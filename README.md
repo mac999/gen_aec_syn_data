@@ -797,6 +797,14 @@ at or above `routing_threshold` (default 2.0) are retrieved; those within
 `routing_both_margin` below it get both. On the reference corpus of 1,958
 documents this gives roughly 50% train, 26% both, 24% retrieve.
 
+Since v0.5.4 the signal scoring is the fallback stage of a cascade. When
+`corpus_routes` is set in config, routes are decided in order by glob
+patterns, a structural gate that drops blank forms, and an embedding
+classifier (`routing_classifier`, nearest-centroid over an Ollama embedding
+model such as `nomic-embed-text`, with labels and example sentences declared
+in config) before any generative model is consulted. See
+[doc/release_v054.md](doc/release_v054.md).
+
 ```bash
 # Score each document and split accordingly
 python main.py --doc-routing auto --dataset both
@@ -1335,7 +1343,8 @@ relative to that input file's own output folder:
     "project_type": "교량",
     "bim_element_ids": ["elem_128", "elem_129"],
     "trade_type": "철근콘크리트",
-    "view_type": "3d_perspective"
+    "view_type": "3d_perspective",
+    "camera": {"elev": 18.0, "azim": -55.0, "projection": "orthographic"}
   },
   "instruction": "현장 사진이 BIM 설계 상태와 일치하는지 판단하고 근거를 설명하라.",
   "output": {
@@ -1459,7 +1468,9 @@ unchanged; tasks differ only by `task_type`, `images`, `instruction`, `output`.
 | `vlm_output_timeout`       | `180`                          | Seconds per VLM call                                                                             |
 | `vlm_context_max_elements` | `10`                           | How many BIM elements are passed to the VLM as grounding text (not stored in the sample)         |
 | `vlm_write_bim_catalog`    | `true`                         | Write per-IFC `bim_elements.json` (audit/verification asset keyed by `GlobalId`)                 |
-| `vlm_tasks`                | 5 tasks (below)                | Per-task specs: `{task_type, images, instruction, labels}`                                       |
+| `vlm_hard_negative_ratio`  | `0.0`                          | Fraction of renders that also emit a constructed absence question about an element type the model has but the render does not show (`label: "absent"`, no model call) |
+| `vlm_allow_render_copy_fallback` | `false`                  | Allow copying the BIM render as the site photo when ComfyUI is unreachable; off, the sample is skipped instead |
+| `vlm_tasks`                | 7 tasks (below)                | Per-task specs: `{task_type, images, instruction, labels}`                                       |
 
 **Built-in tasks** (edit/extend freely in `config.json`):
 
@@ -1470,9 +1481,16 @@ unchanged; tasks differ only by `task_type`, `images`, `instruction`, `output`.
 | `material_identification` | site        | identify material & construction method     | `철근콘크리트` / `철골` / `복합구조` / `기타`   |
 | `progress_assessment`   | site          | assess construction stage & completeness    | `foundation` / `structure` / `finishing` / `completed` |
 | `bim_site_comparison`   | bim + site    | compare design vs site, note mismatches     | `match` / `partial_match` / `mismatch` / `unknown` |
+| `absence_check`         | site          | is the named element visible in the photo?  | `visible` / `not_visible` / `uncertain`       |
+| `spatial_relation`      | bim + site    | spatial relation between elements           | `clear` / `partial` / `unclear`               |
 
 Each task's `labels` are injected into the VLM prompt so the verdict fits the
-task; omit `labels` to fall back to the match/mismatch set.
+task; omit `labels` to fall back to the match/mismatch set. Since v0.5.4 each
+sample is grounded on the elements actually visible in its own render (the
+rasteriser keeps a triangle→element index), the render's camera is stored in
+`metadata.camera`, and `vlm_hard_negative_ratio` adds constructed absence
+questions with no model call — see
+[doc/release_v054.md](doc/release_v054.md).
 
 ```jsonc
 // config.json — add or edit tasks freely
@@ -1615,6 +1633,49 @@ issuing body, document number, effective date and revision label.
 
 Still open: per-chunk routing (the decision is per document today), and
 supersession links between editions of the same regulation.
+
+### v0.5.4 — Routing cascade, refusal twins, grounded VLM renders
+
+Full report with per-track counts and charts: [doc/release_v054.md](doc/release_v054.md).
+
+**Text track**
+
+- `--doc-routing auto` became a cascade (`corpus_routes`): glob patterns,
+  then a structural gate that drops blank forms before any model call, then a
+  nearest-centroid **embedding classifier** (`routing_classifier`, default
+  `nomic-embed-text`) with labels and example sentences in config, and only
+  then the LLM. The signal-weight scoring stays as the fallback.
+- **Refusal twins** (`refusal_twin_ratio`): a fraction of answerable chunks
+  gets a paired refusal sample asking for a value the passage lacks — empty
+  evidence, no measured value in the answer, no numeric overlap with the
+  context. `star_task_share_cap` caps refusal rows (8%) so declining is
+  learned without dominating the mix.
+- `holdout_file` withholds the kcbench holdout documents from every training
+  writer, keyed by `<category>/<stem>` rather than bare filename.
+- `scripts/check_v054_pilot.py` gates a run on refusal share, twin
+  invariants and holdout leaks; the release run passed all three
+  (refusal 2.0%, 302 twins with 0 violations, 0 leaks).
+- Supervised rows carry top-level `doc_id` / `chunk_index` / `source_date` /
+  `version` / `license`, and ids are `<doc_key>#<n>` — numbered per document
+  so partial regeneration never renumbers the rest.
+- Release run (1,958 PDFs): SFT 13,955 / STaR 13,925 (99.8% kept) /
+  RLVR 13,955 / DAPT 13,374 / DPO 11,324 / RAG 19,090 rows.
+
+**VLM track**
+
+- Renders record which elements are actually visible (the rasteriser keeps
+  its triangle→element index), and each sample is grounded on its own
+  render's visible elements instead of the group's first entries. The camera
+  (`elev`/`azim`/projection) is in every sample's metadata and a per-model
+  `render_catalog.json` lists every render with its camera and visibility.
+- Copying the BIM render in place of a failed site photo now requires opting
+  in (`vlm_allow_render_copy_fallback`, default off); the silent fallback
+  paired photo questions with renderings.
+- **Constructed hard negatives** (`vlm_hard_negative_ratio`): absence
+  questions about an element type present in the model but not visible in
+  this render — label `absent`, empty evidence, no model call.
+- Release run: 7,785 samples from 172 IFC models (1,089 renders × 7 tasks
+  + 162 hard negatives), camera metadata on every row.
 
 ### v0.5.3 — Task mix fixes and versioned settings
 
