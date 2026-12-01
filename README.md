@@ -1638,7 +1638,7 @@ supersession links between editions of the same regulation.
 
 ## Revision History
 
-### v0.5.4 — Routing cascade, refusal twins, grounded VLM renders
+### v0.5.4 — Routing cascade, refusal twins, grounded VLM renders (2026-11-29)
 
 Full report with per-track counts and charts: [doc/release_v054.md](doc/release_v054.md).
 
@@ -1681,7 +1681,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
 - Release run: 7,785 samples from 172 IFC models (1,089 renders × 7 tasks
   + 162 hard negatives), camera metadata on every row.
 
-### v0.5.3 — Task mix fixes and versioned settings
+### v0.5.3 — Task mix fixes and versioned settings (2026-10-18)
 
 - The SFT task for a chunk is now offset per document. Before, the task was a
   function of the chunk's index alone, so every short document started on the
@@ -1717,7 +1717,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
   Every SFT task is now represented, including `structure`. JSON parse
   failures went from 204 in a 150-sample pilot to zero.
 
-### v0.5.2 — Prompts and models declared in config.json
+### v0.5.2 — Prompts and models declared in config.json (2026-09-26)
 
 - `sft_tasks` now ships expanded in `config.json` with every template in full,
   matching how `vlm_tasks` has always worked. The table in `src/sft_tasks.py`
@@ -1727,7 +1727,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
 - `dpo_overreach_text`, `star_task_verifiers` and `routing_signals` moved out
   of the modules into config as well.
 
-### v0.5.1 — STaR filtering and RLVR export
+### v0.5.1 — STaR filtering and RLVR export (2026-09-26)
 
 - `src/verifiers.py` checks a generated answer against its source by rule:
   measured values and article references must occur in the text, refusal tasks
@@ -1738,7 +1738,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
   can compute the reward without a judge model.
 - `--dataset all` now covers SFT, DAPT, DPO, STaR and RLVR.
 
-### v0.5.0 — SFT task mix, document routing, DPO
+### v0.5.0 — SFT task mix, document routing, DPO (2026-09-26)
 
 - `sft_tasks` replaces the single regulation-QA template with seven tasks
   across three retrieval modes (`open_book`, `closed_book`, `raft`). A census
@@ -1752,7 +1752,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
 - Two VLM tasks target hallucination: `absence_check` and `spatial_relation`.
 - New options appear on the CLI, in `config.json`, and in the webview panel.
 
-### v0.4.6 — Dataset review webview (`--webview`)
+### v0.4.6 — Dataset review webview (`--webview`) (2026-09-07)
 
 - New `--webview` (plus `--webview-host`, `--webview-port`, `--no-browser`)
   starts a local Flask UI for checking that a run actually produced sensible
@@ -1780,14 +1780,14 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
   `_sft`/`_dapt`/`_vlm` suffix), and the `--dataset` / `--backend` defaults
   quoted from `config.json`.
 
-### v0.4.5 — Generation provenance in every VLM sample
+### v0.4.5 — Generation provenance in every VLM sample (2026-08-26)
 
 - Which model labelled a record could previously only be recovered from the
   `config.json` git history. Each `VLMSample` now carries the pipeline version,
   the VLM/SD models and the sampling settings in its metadata. The field is
   optional, so datasets generated before v0.4.5 still validate.
 
-### v0.4.4 — Default VLM model → `qwen3-vl:30b` (DGX Spark)
+### v0.4.4 — Default VLM model → `qwen3-vl:30b` (DGX Spark) (2026-08-04)
 
 - Default `vlm_ollama_model` upgraded from `qwen2.5vl:7b` to **`qwen3-vl:30b`**
   (MoE 30B-A3B, ~20 GB): 30B-class quality that stays fast on bandwidth-bound
@@ -1796,7 +1796,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
   stack (text + vision + ComfyUI) fits the 128 GB pool (~45–50 GB peak; sLLM/VLM
   run sequentially). Smaller GPUs can still set `qwen3-vl:8b` / `qwen2.5vl:7b`.
 
-### v0.4.3 — One-command launchers
+### v0.4.3 — One-command launchers (2026-08-03)
 
 - `run_pipeline.sh` (Ubuntu/Linux) and `run_pipeline.bat` (Windows): start the
   Ollama server, pull the LLM/VLM models named in `config.json` (ollama backends
@@ -1804,13 +1804,13 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
   through to `main.py`). ComfyUI is not auto-started (warned, non-fatal).
 - Default VLM model confirmed as `qwen2.5vl:7b` (best VRAM/quality balance).
 
-### v0.4.2 — Separate Ollama server for VLM
+### v0.4.2 — Separate Ollama server for VLM (2026-08-03)
 
 - New `vlm_ollama_base_url`: point the vision model at its own Ollama server
   (separate port / second GPU). Empty (default) shares `ollama_base_url`, so
   existing single-server setups are unchanged.
 
-### v0.4.1 — Consistent VLM output backends
+### v0.4.1 — Consistent VLM output backends (2026-08-03)
 
 - `vlm_output_backend` now mirrors the sLLM `llm_backend` choices: `"ollama"`
   (vision model) **or** `"gemini"` (multimodal, same key/model as the sLLM gemini
@@ -1819,7 +1819,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
   Gemini works for both sLLM and VLM (§3); the pipeline never auto-starts a
   backend.
 
-### v0.4 — Config-driven prompts, negative SFT samples, VLM-in-the-loop
+### v0.4 — Config-driven prompts, negative SFT samples, VLM-in-the-loop (2026-08-02)
 
 **sLLM SFT**
 
@@ -1854,7 +1854,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
   `bim_elements.json`), generated from `Duplex_A_20110907.ifc` with
   `qwen2.5vl:7b` — see [VLM tasks & output generation](#vlm-tasks--output-generation-vlm-in-the-loop).
 
-### v0.3.1 — Parser robustness, metadata accuracy
+### v0.3.1 — Parser robustness, metadata accuracy (2026-08-02)
 
 - SFT JSON parser rewritten around balanced-brace scanning: strips `<think>`
   blocks, isolates the QA object even when the reply carries surrounding prose
@@ -1865,7 +1865,7 @@ Full report with per-track counts and charts: [doc/release_v054.md](doc/release_
   `…매뉴얼(2024).pdf`) when present, overriding the model's guess from the
   opening pages.
 
-### v0.3 — VLM realism, corpus quality
+### v0.3 — VLM realism, corpus quality (2026-07-23)
 
 **VLM image synthesis rewritten.** Site photos were previously recoloured
 wireframes rather than photographs.
@@ -1898,13 +1898,13 @@ wireframes rather than photographs.
 - Ollama `num_ctx` / `num_predict` set explicitly — the defaults opened the
   model at its full 262 144-token context and truncated replies mid-JSON
 
-### v0.2 — Multi-backend sLLM
+### v0.2 — Multi-backend sLLM (2026-07-23)
 
 - llama-server and Gemini backends, parallel workers, multi-QA per chunk
 - DAPT dataset mode; per-input-file output folders
 - `config.json` defaults with CLI override and `--save-config`
 
-### v0.1 — Initial release
+### v0.1 — Initial release (2026-06-29)
 
 - PyMuPDF chunking, Ollama SFT synthesis, IfcOpenShell parsing, ComfyUI VLM branch
 
