@@ -1634,6 +1634,10 @@ issuing body, document number, effective date and revision label.
 Still open: per-chunk routing (the decision is per document today), and
 supersession links between editions of the same regulation.
 
+---
+
+## Revision History
+
 ### v0.5.4 — Routing cascade, refusal twins, grounded VLM renders
 
 Full report with per-track counts and charts: [doc/release_v054.md](doc/release_v054.md).
