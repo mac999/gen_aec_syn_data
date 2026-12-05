@@ -1109,7 +1109,7 @@ settings that made it can be matched by name.
 ```
 usage: aec-pipeline [-h] [--input-dir DIR] [--output-dir DIR]
                     [--pdf PDF_PATH] [--ifc IFC_PATH]
-                    [--dataset {sft,dapt,both}]
+                    [--dataset {sft,dapt,both,dpo,star,rlvr,all}]
                     [--backend {ollama,llamaserver,gemini,none}]
                     [--parallel N] [--qa-per-chunk N]
                     [--model MODEL] [--ollama-url URL]
@@ -1123,6 +1123,10 @@ usage: aec-pipeline [-h] [--input-dir DIR] [--output-dir DIR]
                     [--config JSON] [--save-config JSON]
                     [--webview] [--webview-host HOST] [--webview-port PORT]
                     [--no-browser]
+                    [--star-min-score S]
+                    [--doc-routing {train,retrieve,both,auto}]
+                    [--sft-tasks NAMES] [--raft-distractors N]
+                    [--dpo-rejections KINDS] [--reuse-images]
                     [--only-new] [--dry-run] [--verbose]
 
 Options:
@@ -1131,7 +1135,8 @@ Options:
   --pdf PDF_PATH               Explicit PDF file(s) to process (repeatable)
   --ifc IFC_PATH               Explicit IFC file(s) to process (repeatable)
 
-  --dataset {sft,dapt,both}    sLLM dataset(s) to generate from PDFs  [both]
+  --dataset {sft,dapt,both,dpo,star,rlvr,all}
+                               sLLM dataset(s) to generate from PDFs  [both]
   --backend {ollama,llamaserver,gemini,none}
                                LLM backend for SFT synthesis  [ollama]
   --parallel N                 Concurrent worker threads
@@ -1157,6 +1162,14 @@ Options:
   --webview-host HOST          Interface to bind  [127.0.0.1]
   --webview-port PORT          Port to listen on  [8050]
   --no-browser                 Do not open a browser window on start
+
+  --star-min-score S           Verification score a STaR sample must reach (0.0-1.0)  [1.0]
+  --doc-routing MODE           train | retrieve | both | auto (cascade, see Document routing)  [train]
+  --sft-tasks NAMES            Comma-separated subset of the configured SFT tasks  [all]
+  --raft-distractors N         Distractor passages beside the answering one in raft prompts  [3]
+  --dpo-rejections KINDS       Comma-separated: unsupported, fabricated, overreach  [all]
+  --reuse-images               Reuse renders, depth maps and site photos already on disk;
+                               text datasets are still rebuilt
 
   --only-new                   Skip inputs whose dataset JSONL already exists
   --dry-run                    Discover files only; skip all inference
@@ -1419,6 +1432,38 @@ Customise QA generation without touching code (see the [usage example](#negative
 | `dapt_infer_metadata`  | `true`  | One Ollama call per document fills `source_type`, `source_org`, `source_date`, `project_type`, `domain_tags`, `license`. Fields are left empty on failure rather than guessed. |
 | `dapt_dedupe`          | `true`  | Drop repeated chunks by `raw_hash` (repeated notices, running headers)                                        |
 
+### Routing, refusal twins and holdout
+
+Added in v0.5.4. See [doc/release_v054.md](doc/release_v054.md) for how the
+pieces interact.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `doc_routing` | `train` | `train`, `retrieve`, `both` or `auto` (same as `--doc-routing`) |
+| `corpus_routes` | `[]` | Ordered cascade for `auto`: glob patterns, a structural gate for blank forms, the embedding classifier, then the LLM. Empty falls back to `routing_signals` scoring. |
+| `routing_classifier` | *(off)* | Nearest-centroid labeller over an Ollama embedding model (`nomic-embed-text`). Labels and example sentences are declared here; the `search_document:` prefix is added automatically. |
+| `rag_min_chars` | `120` | Chunks shorter than this are left out of `rag_corpus.jsonl` |
+| `refusal_twin_ratio` | `0.0` | Fraction of `grounded_rag` chunks that also emit a refusal twin: same question, context rebuilt without the golden passage. `0.3` in `config_v054.json`. |
+| `refusal_twin_answer` | `제시된 자료만으로는 확인할 수 없습니다. {doc}의 {section} 조문이 필요합니다.` | Answer template for twins. `{doc}` and `{section}` come from the source row; with no section the second sentence names the document only. Translate it for a non-Korean corpus. |
+| `star_task_share_cap` | `{}` | Upper bound on a task type's share of verified STaR output per document, e.g. `{"refusal": 0.08}` |
+| `star_min_score` | `1.0` | Verification score a STaR sample must reach; `1.0` requires every check to pass |
+| `holdout_file` | `""` | kcbench holdout manifest (`ground_truth_*/holdout.json`). Listed documents are excluded from SFT/STaR/DPO/RLVR; DAPT and the RAG corpus keep them. Matched by `<category>/<stem>`. |
+| `generator_version` | `""` | Written to every row's top-level `version` field so mixed-release directories stay attributable (`v0.5.4` in `config_v054.json`) |
+
+### DPO and RAFT
+
+| Parameter | Default | Description |
+|---|---|---|
+| `dpo_rejection_kinds` | `[unsupported, fabricated, overreach]` | How rejected answers are constructed from the accepted one: citation removed, threshold altered, or answering where the right response is to decline. No model judges the pair. |
+| `dpo_seed` | `20260926` | Seed for the rejection construction, so pairs are reproducible |
+| `raft_distractors` | `3` | Passages added beside the answering one in `raft` prompts |
+
+### PDF text extraction
+
+| Parameter | Default | Description |
+|---|---|---|
+| `space_gap_ratio` | `0.2` | Some Korean PDFs place glyphs individually with no space characters. A gap wider than this fraction of the median glyph width is read as a word break. `0` disables the reconstruction. |
+
 ### IFC rendering
 
 | Parameter                       | Default                                        | Description                                                                                     |
@@ -1448,6 +1493,8 @@ Customise QA generation without touching code (see the [usage example](#negative
 | `vlm_positive_prompt`       | see `config.json`         | Supports `{project_type}`, `{trade_type}`, `{view_type}` substitution                                 |
 | `vlm_negative_prompt`       | see `config.json`         | Suppresses the CAD look, demolition drift, wire-mesh wallpaper, desert drift, and paved ground             |
 | `vlm_trade_prompts`         | `{}`                      | Optional per-`trade_type` fragment appended to the positive prompt                                        |
+| `comfyui_timeout`           | `300`                     | Seconds to wait for each ComfyUI image before the sample is skipped                                        |
+| `reuse_images`              | `false`                   | Reuse renders, depth maps and site photos already on disk (matched by deterministic file name) instead of regenerating them. Same as `--reuse-images`. |
 
 > These control **image synthesis only** — the BIM render and ComfyUI site-photo
 > pipeline. How each sample's *text* output is produced is separate (below).
