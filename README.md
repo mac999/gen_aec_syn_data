@@ -42,6 +42,7 @@ The pipeline that ingests AEC source documents and 3D BIM models (IFC) to automa
   - [Customising prompts and models](#customising-prompts-and-models)
   - [Output files](#output-files)
 - [Dataset review webview](#dataset-review-webview)
+- [Pre-generated datasets](#pre-generated-datasets)
 - [Output Schema](#output-schema)
 - [Configuration](#configuration)
 - [Depth-conditioned site-photo synthesis](#depth-conditioned-site-photo-synthesis)
@@ -1289,6 +1290,29 @@ trees and statistics refresh by themselves.
 > The 3D view loads three.js from a CDN, so IFC rendering needs internet access
 > the first time a browser fetches it. Everything else — including PDF page
 > rendering — is served locally.
+
+---
+
+## Pre-generated datasets
+
+Datasets already generated with this tool are published on a shared Google
+Drive folder. The download scripts live in the companion benchmark repository,
+[kcbench](https://github.com/mac999/kcbench), which consumes them:
+
+```bash
+git clone https://github.com/mac999/kcbench && cd kcbench
+./download_dataset.sh v054        # Windows: download_dataset.bat v054
+```
+
+| Release | Destination in kcbench | Generator config |
+|---|---|---|
+| `v052` (default) | `train_data_v052/train_data/` | `config_v052.json` |
+| `v053` | `train_data_v053/train_data/` | `config_v053.json` |
+| `v054` | `train_data_v054/train_data/` | `config_v054.json` |
+
+The source corpus (`data/`) and catalogue (`metadata/`) are fetched alongside
+into `train_data_v052/`. Re-running resumes partial downloads. The v0.5.4
+release is described in [doc/release_v054.md](doc/release_v054.md).
 
 ---
 
