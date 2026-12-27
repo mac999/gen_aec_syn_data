@@ -55,7 +55,7 @@ fi
 COMFY_URL="$(read_cfg comfyui_url http://127.0.0.1:8188)"
 if ! curl -sf "${COMFY_URL}/system_stats" >/dev/null 2>&1; then
   echo "NOTE: ComfyUI not reachable at ${COMFY_URL}. VLM site-photo synthesis will"
-  echo "      fall back to copying the BIM render. Start ComfyUI to get real photos."
+  echo "      skip its views unless vlm_allow_render_copy_fallback is on."
 fi
 
 # --- 3. Python environment ----------------------------------------------------

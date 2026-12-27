@@ -77,7 +77,7 @@ del "%CFGTMP%" >nul 2>nul
 curl -sf "%OLLAMA_URL%/api/tags" >nul 2>nul
 if not errorlevel 1 goto :run
 echo NOTE: Ollama not reachable at %OLLAMA_URL%. Browsing and exports still work,
-echo       but starting a generation run from the webview will fail.
+echo       but a generation run from the webview needs it for any step set to ollama.
 echo       Use run_pipeline.bat first to bring Ollama up and pull the models.
 
 REM --- 3. Run ----------------------------------------------------------------

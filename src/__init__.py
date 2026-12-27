@@ -1,7 +1,7 @@
 # AEC Synthetic Dataset Generation Pipeline
 """Top-level package.
 
-Heavy engine modules (langchain, ifcopenshell, …) are imported lazily so that
+Heavy engine modules (ifcopenshell, matplotlib, …) are imported lazily so that
 ``import gen_aec_syn_data`` and ``gen_aec_syn_data.__version__`` stay cheap.
 """
 from __future__ import annotations

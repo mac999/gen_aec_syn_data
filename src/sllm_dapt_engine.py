@@ -18,9 +18,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import requests
-
 from .config import PipelineConfig
+from .llm_client import LLMClient, step_backend
 from .schemas import DAPTSample, DocumentChunk
 
 logger = logging.getLogger("AEC_Pipeline.sllm_dapt_engine")
@@ -51,10 +50,11 @@ JSON만 응답하세요:
 
 
 def infer_doc_metadata(
-    chunks: List[DocumentChunk], config: PipelineConfig
+    chunks: List[DocumentChunk], config: PipelineConfig,
+    client: Optional[LLMClient] = None,
 ) -> Dict[str, Any]:
     """
-    Ask the local Ollama model for document-level metadata, once per document.
+    Ask the LLM for document-level metadata, once per document.
 
     The DAPT schema carries source_type / source_org / source_date /
     project_type / domain_tags / license, but nothing ever populated them, so
@@ -63,28 +63,20 @@ def infer_doc_metadata(
     defaults rather than writing a guess.
     """
     head = "\n".join(c.text for c in chunks[:6])[:4000]
-    payload = {
-        "model": config.ollama_model,
-        "prompt": _DOC_META_PROMPT.format(head=head),
-        "stream": False,
-        # think:false shuts the reasoning channel; without it qwen3 spends the
-        # whole num_predict budget there and returns an empty answer. With the
-        # channel shut it reasons in plain prose instead and still never
-        # reaches the JSON, so the grammar is what actually forces an object.
-        "think": False,
-        "format": "json",
-        "options": {
-            "temperature": 0.0,
-            "num_ctx": config.ollama_num_ctx,
-            "num_predict": 2048,
-        },
-    }
+    client = client or LLMClient(config)
     try:
-        resp = requests.post(
-            f"{config.ollama_base_url}/api/generate", json=payload, timeout=600
+        raw = client.complete(
+            _DOC_META_PROMPT.format(head=head),
+            step="dapt_metadata", backend=step_backend(config, "dapt_metadata"),
+            json_mode=True, temperature=0.0,
+            # think=False shuts the reasoning channel; without it qwen3 spends
+            # the whole num_predict budget there and returns an empty answer.
+            # With the channel shut it reasons in plain prose instead and still
+            # never reaches the JSON, so the grammar is what actually forces an
+            # object.
+            think=False,
+            options={"num_ctx": config.ollama_num_ctx, "num_predict": 2048},
         )
-        resp.raise_for_status()
-        raw = resp.json().get("response", "")
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
             raise ValueError(f"no JSON object in reply ({len(raw)} chars)")
@@ -114,8 +106,10 @@ class SLLM_DAPT_Engine:
     string / empty list.
     """
 
-    def __init__(self, config: PipelineConfig) -> None:
+    def __init__(self, config: PipelineConfig,
+                 llm: Optional[LLMClient] = None) -> None:
         self.config = config
+        self.llm = llm or LLMClient(config)
         self._sample_counter = 0
         self._chapter = ""
         self._article = ""
@@ -151,7 +145,8 @@ class SLLM_DAPT_Engine:
         meta = dict(doc_meta or {})
 
         if self.config.dapt_infer_metadata and chunks:
-            for key, value in infer_doc_metadata(chunks, self.config).items():
+            inferred = infer_doc_metadata(chunks, self.config, self.llm)
+            for key, value in inferred.items():
                 meta.setdefault(key, value)
 
         written = 0

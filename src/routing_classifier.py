@@ -37,6 +37,8 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
+from .llm_client import LLMClient, routing_model, step_backend
+
 logger = logging.getLogger("AEC_Pipeline.routing_classifier")
 
 
@@ -76,7 +78,7 @@ def _centroid(vectors: List[Sequence[float]]) -> List[float]:
 class EmbeddingRouter:
     """Nearest-centroid labelling over an Ollama embedding model."""
 
-    def __init__(self, config) -> None:
+    def __init__(self, config, client: Optional[LLMClient] = None) -> None:
         spec = getattr(config, "routing_classifier", None) or {}
         self.enabled = bool(spec.get("labels"))
         self.model = spec.get("model", "nomic-embed-text")
@@ -97,7 +99,10 @@ class EmbeddingRouter:
         # the prompt is a config string for the same reason the SFT prompts
         # are, and {labels} / {text} are filled in here.
         llm = spec.get("llm") or {}
-        self.llm_model = str(llm.get("model") or "")
+        self.llm_backend = step_backend(config, "routing")
+        self.llm_model = (routing_model(config, self.llm_backend)
+                          if llm.get("model") else "")
+        self.client = client or LLMClient(config)
         self.llm_prompt = str(llm.get("prompt_template") or DEFAULT_LLM_PROMPT)
         self.llm_temperature = float(llm.get("temperature", 0.0))
         self.llm_max_chars = int(llm.get("max_chars", 1500))
@@ -161,18 +166,14 @@ class EmbeddingRouter:
 
     def _ask_llm(self, text: str) -> str:
         """Label from the LLM, or "" when it declines or is unreachable."""
-        import requests  # noqa: PLC0415
         prompt = self.llm_prompt.format(
             labels="\n".join(f"- {n}" for n in self._labels),
             text=text[:self.llm_max_chars])
         try:
-            r = requests.post(
-                f"{self.base_url.rstrip('/')}/api/generate",
-                json={"model": self.llm_model, "prompt": prompt, "stream": False,
-                      "options": {"temperature": self.llm_temperature}},
-                timeout=self.timeout)
-            r.raise_for_status()
-            answer = (r.json().get("response") or "").strip()
+            answer = self.client.complete(
+                prompt, step="routing", backend=self.llm_backend,
+                model=self.llm_model, temperature=self.llm_temperature,
+                timeout=self.timeout, base_url=self.base_url).strip()
         except Exception as exc:
             logger.warning("Routing LLM unavailable (%s); leaving the "
                            "document uncertain", exc)

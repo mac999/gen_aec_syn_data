@@ -67,7 +67,7 @@ fi
 OLLAMA_URL="$("$PY" -c "import json;print(json.load(open('config.json')).get('ollama_base_url','http://localhost:11434'))" 2>/dev/null || echo http://localhost:11434)"
 if ! curl -sf "${OLLAMA_URL}/api/tags" >/dev/null 2>&1; then
   echo "NOTE: Ollama not reachable at ${OLLAMA_URL}. Browsing and exports still work,"
-  echo "      but starting a generation run from the webview will fail."
+  echo "      but a generation run from the webview needs it for any step set to ollama."
   echo "      Use ./run_pipeline.sh first to bring Ollama up and pull the models."
 fi
 

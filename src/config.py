@@ -101,6 +101,19 @@ JSON 스키마:
 JSON 응답:"""
 
 
+# Asks the vision model for one VLM sample's answer. {instruction} is the task's
+# question, {bim_context} the visible elements' properties, {labels} the task's
+# verdict vocabulary joined with "|". Literal braces are doubled.
+DEFAULT_VLM_ANSWER_PROMPT_TEMPLATE = """\
+{instruction}
+
+참고용 BIM 요소 속성(정답 판단의 근거로 활용):
+{bim_context}
+
+아래 JSON 형식으로만 응답하라 (마크다운/추가 텍스트 없이):
+{{"answer": "<한국어 설명>", "label": "<{labels}>", "evidence": ["<근거1>", "<근거2>"]}}"""
+
+
 def default_config_path(path: str | Path | None = None) -> Optional[Path]:
     """Where :meth:`PipelineConfig.load_default` would read config.json from.
 
@@ -127,8 +140,11 @@ class PipelineConfig:
     # so each implies SFT generation.
     dataset_mode: str = "sft"
 
-    # LLM backend 
-    llm_backend: str = "ollama"           # "ollama" | "llamaserver" | "gemini"
+    # LLM backend: "ollama" | "llamaserver" | "gemini" | "anthropic" | "openai"
+    # | "none". Text steps (QA, DAPT metadata, document routing) all follow it;
+    # see also dapt_metadata_backend, routing_classifier.llm.backend and
+    # vlm_output_backend.
+    llm_backend: str = "ollama"
     llm_parallel: int = 1                 # concurrent worker threads
     qa_per_chunk: int = 3                 # QA pairs generated per chunk call
 
@@ -150,9 +166,31 @@ class PipelineConfig:
     # this on only for a model you have checked.
     ollama_json_mode: bool = False
 
-    # Gemini API 
-    gemini_api_key: str = ""              # or set GEMINI_API_KEY env var
+    # Hosted APIs. An empty key falls back to GEMINI_API_KEY, ANTHROPIC_API_KEY
+    # or OPENAI_API_KEY (environment or .env), which keeps keys out of this file.
+    # Each model serves text and VLM answers alike.
+    gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-sonnet-5-6"
+    anthropic_base_url: str = "https://api.anthropic.com"
+    openai_api_key: str = ""
+    openai_model: str = "gpt-6.1-terra"
+    # Any OpenAI-compatible server works here, given a key (any text if the
+    # server does not check it).
+    openai_base_url: str = "https://api.openai.com/v1"
+    # Output limit per hosted call. Reasoning models spend it on hidden tokens
+    # too, so a low value truncates the JSON.
+    hosted_max_output_tokens: int = 16384
+    # Extra attempts after a 429 or overload reply, and the longest single wait.
+    # Separate from llm_max_retries, which covers unusable answers.
+    llm_rate_limit_retries: int = 5
+    llm_rate_limit_max_wait: float = 60.0
+    llm_timeout: int = 900                # seconds per text call
+    # {model: [input, output]} in USD per 1M tokens. Extends or overrides the
+    # table in llm_client.py; affects reported costs only.
+    llm_prices: dict = field(default_factory=dict)
 
     # llama-server
     llama_server_url: str = "http://localhost:8080"
@@ -332,10 +370,9 @@ class PipelineConfig:
     # ── VLM output generation (VLM-in-the-loop) ───────────────────────────
     # BIM renders and ComfyUI site-photo synthesis are UNCHANGED; this only
     # controls how each VLMSample.output (answer/label/evidence) is produced.
-    # Mirrors the sLLM `llm_backend` choices for consistency:
     #   "ollama"   — Ollama vision model (vlm_ollama_model) on the sample images
-    #   "gemini"   — Gemini multimodal API (shares gemini_api_key / gemini_model
-    #                with the sLLM gemini backend)
+    #   "gemini" | "anthropic" | "openai" — that API's *_model, which must
+    #                accept images; key and model are shared with llm_backend
     #   "template" — fixed placeholder text (default; no model needed)
     # (llama-server is sLLM-text-only; it is not used for VLM vision output.)
     vlm_output_backend: str = "template"
@@ -346,6 +383,10 @@ class PipelineConfig:
     vlm_ollama_base_url: str = ""
     vlm_output_temperature: float = 0.2
     vlm_output_timeout: int = 180            # seconds per VLM call
+    # Prompt around each task's instruction. Empty = the built-in template,
+    # DEFAULT_VLM_ANSWER_PROMPT_TEMPLATE above, which names the placeholders.
+    vlm_answer_prompt_template: str = ""
+    vlm_empty_context_text: str = "(제공된 속성 없음)"
     # BIM element properties are passed to the VLM as grounding context (they are
     # NOT written into the sample). Cap how many elements go into that text.
     vlm_context_max_elements: int = 10
@@ -436,6 +477,11 @@ class PipelineConfig:
     # closed_book | raft. A single open_book task reproduces the old
     # behaviour, which taught extraction from supplied text and nothing else.
     sft_tasks: list = field(default_factory=list)
+    # Name of a task group to run instead of all of sft_tasks; "" = all.
+    # Built-in groups (uc1_safety, ...) are in sft_tasks.DEFAULT_SFT_TASK_SETS;
+    # sft_task_sets adds or replaces groups: {name: [task name or object]}.
+    sft_task_set: str = ""
+    sft_task_sets: dict = field(default_factory=dict)
     # Passages added beside the answering one in raft prompts.
     raft_distractors: int = 3
 
@@ -506,7 +552,7 @@ class PipelineConfig:
 
     # Content-based labelling used by corpus_routes' `embed_label` condition.
     # {model, prefix, labels: {name: [example passages]}, uncertain_margin,
-    #  llm: {model, prompt_template, temperature}}. The llm block is the
+    #  llm: {backend, model, prompt_template, temperature}}. The llm block is the
     # cascade's last stage: it is asked only about documents whose top two
     # labels sit inside uncertain_margin (15% of the measured sample), and
     # its prompt is a config string for the same reason the SFT prompts are.
@@ -525,8 +571,9 @@ class PipelineConfig:
 
     # DAPT corpus 
     # Fill source_type/source_org/source_date/project_type/domain_tags/license
-    # with one Ollama call per document; they shipped empty otherwise.
+    # with one LLM call per document; they shipped empty otherwise.
     dapt_infer_metadata: bool = True
+    dapt_metadata_backend: str = ""       # "" = same as llm_backend
     dapt_dedupe: bool = True              # drop repeated chunks by raw_hash
 
     def __post_init__(self) -> None:

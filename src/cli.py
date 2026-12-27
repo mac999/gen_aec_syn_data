@@ -36,7 +36,7 @@ def _parse_args(defaults) -> argparse.Namespace:
     """Build the CLI; *defaults* (a PipelineConfig) seeds every default value."""
     parser = argparse.ArgumentParser(
         prog="aec-pipeline",
-        description="AEC Synthetic Dataset Generation Pipeline (100%% Local Edition). "
+        description="AEC Synthetic Dataset Generation Pipeline for sLLM and VLM training. "
                     "Defaults are read from config.json.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -87,8 +87,10 @@ def _parse_args(defaults) -> argparse.Namespace:
     parser.add_argument(
         "--backend",
         default=defaults.llm_backend,
-        choices=["ollama", "llamaserver", "gemini", "none"],
-        help="LLM backend: 'ollama', 'llamaserver' (direct HTTP + JSON mode), 'gemini' (Google API), or 'none' (no LLM).",
+        choices=["ollama", "llamaserver", "gemini", "anthropic", "openai", "none"],
+        help="LLM backend for the text steps: 'ollama' or 'llamaserver' (local), "
+             "'gemini', 'anthropic' or 'openai' (hosted, billed per token), or "
+             "'none' (no QA generation).",
     )
     parser.add_argument(
         "--parallel",
@@ -129,6 +131,38 @@ def _parse_args(defaults) -> argparse.Namespace:
         "--gemini-model",
         default=defaults.gemini_model,
         help="Gemini model name (used when --backend=gemini).",
+    )
+    parser.add_argument(
+        "--anthropic-api-key",
+        default=defaults.anthropic_api_key,
+        help="Anthropic API key. Falls back to ANTHROPIC_API_KEY env var / .env file.",
+    )
+    parser.add_argument(
+        "--anthropic-model",
+        default=defaults.anthropic_model,
+        help="Anthropic model name (used when a backend is 'anthropic').",
+    )
+    parser.add_argument(
+        "--openai-api-key",
+        default=defaults.openai_api_key,
+        help="OpenAI API key. Falls back to OPENAI_API_KEY env var / .env file.",
+    )
+    parser.add_argument(
+        "--openai-model",
+        default=defaults.openai_model,
+        help="OpenAI model name (used when a backend is 'openai').",
+    )
+    parser.add_argument(
+        "--openai-base-url",
+        default=defaults.openai_base_url,
+        help="OpenAI-compatible API base URL.",
+    )
+    parser.add_argument(
+        "--vlm-backend",
+        default=defaults.vlm_output_backend,
+        choices=["ollama", "vlm", "gemini", "anthropic", "openai", "template", "none"],
+        help="Backend that writes VLM answers; 'template' leaves them empty. "
+             "Set separately from --backend.",
     )
     parser.add_argument(
         "--temperature",
@@ -225,10 +259,18 @@ def _parse_args(defaults) -> argparse.Namespace:
              "regulations and forms are routed to retrieval).",
     )
     parser.add_argument(
+        "--sft-task-set",
+        default=defaults.sft_task_set,
+        metavar="NAME",
+        help="Named group of SFT tasks to run, e.g. uc1_safety "
+             "(built in or from sft_task_sets; empty = all configured tasks).",
+    )
+    parser.add_argument(
         "--sft-tasks",
         default="",
         metavar="NAMES",
-        help="Comma-separated subset of the configured SFT task names "
+        help="Comma-separated subset of the configured SFT task names, or of "
+             "the chosen --sft-task-set "
              "(default: all configured tasks).",
     )
     parser.add_argument(
@@ -308,6 +350,13 @@ def _build_config(args: argparse.Namespace, base):
     _apply("llama_server_url", args.llama_server_url)
     _apply("gemini_api_key", args.gemini_api_key)
     _apply("gemini_model", args.gemini_model)
+    _apply("anthropic_api_key", args.anthropic_api_key)
+    _apply("anthropic_model", args.anthropic_model)
+    _apply("openai_api_key", args.openai_api_key)
+    _apply("openai_model", args.openai_model)
+    _apply("openai_base_url", args.openai_base_url)
+    _apply("vlm_output_backend", args.vlm_backend)
+    _apply("sft_task_set", args.sft_task_set)
     _apply("ollama_temperature", args.temperature)
     _apply("max_samples_per_doc", args.max_samples)
     _apply("chunk_min_size", args.chunk_min)
@@ -325,13 +374,16 @@ def _build_config(args: argparse.Namespace, base):
     if args.dpo_rejections:
         cfg.dpo_rejection_kinds = [k.strip() for k in args.dpo_rejections.split(",") if k.strip()]
     if args.sft_tasks:
-        from .sft_tasks import load_tasks  # noqa: PLC0415
+        from .sft_tasks import resolve_tasks  # noqa: PLC0415
         wanted = {n.strip() for n in args.sft_tasks.split(",") if n.strip()}
-        chosen = [t for t in load_tasks(cfg.sft_tasks) if t.name in wanted]
+        chosen = [t for t in resolve_tasks(cfg) if t.name in wanted]
         if not chosen:
             raise SystemExit(f"--sft-tasks matched no task: {sorted(wanted)}")
         cfg.sft_tasks = [{"name": t.name, "retrieval": t.retrieval,
-                          "template": t.template, "weight": t.weight} for t in chosen]
+                          "template": t.template, "weight": t.weight,
+                          "model": t.model, "verifiers": list(t.verifiers)}
+                         for t in chosen]
+        cfg.sft_task_set = ""  # already applied above
     cfg.__post_init__()  # re-normalise Path fields after override
     return cfg
 
@@ -366,21 +418,32 @@ def main() -> int:
         )
 
     if args.dry_run:
+        from .llm_client import (  # noqa: PLC0415
+            active_steps, backend_model, log_estimate, missing_keys)
+        from .pipeline import AECPipeline       # noqa: PLC0415
+        from .sft_tasks import resolve_tasks    # noqa: PLC0415
+
         logger.info("=== DRY RUN ===")
         logger.info("Input dir   : %s", cfg.input_dir)
         logger.info("Output dir  : %s", cfg.output_dir)
         logger.info("Dataset mode: %s", cfg.dataset_mode)
         logger.info("LLM backend : %s", cfg.llm_backend)
-        logger.info("Ollama model: %s", cfg.ollama_model)
+        logger.info("LLM model   : %s", backend_model(cfg, cfg.llm_backend) or "-")
+        logger.info("SFT tasks   : %s%s", ", ".join(t.name for t in resolve_tasks(cfg)),
+                    f" (set {cfg.sft_task_set})" if cfg.sft_task_set else "")
+        logger.info("VLM backend : %s", cfg.vlm_output_backend)
         logger.info("ComfyUI URL : %s", cfg.comfyui_url)
 
         # the same extensions the pipeline will discover, not .pdf alone --
         # a dry run that reports zero documents for a corpus the real run
         # would read is worse than no dry run
+        # Files named on the command line replace the scan, as in a real run.
+        explicit = bool(args.pdfs or args.ifcs)
+        scan = cfg.input_dir.exists() and not explicit
         pdfs = sorted(f for ext in cfg.input_extensions
                       for f in cfg.input_dir.glob("**/*%s" % ext)) \
-            if cfg.input_dir.exists() else []
-        ifcs = sorted(cfg.input_dir.glob("**/*.ifc")) if cfg.input_dir.exists() else []
+            if scan else list(args.pdfs or [])
+        ifcs = sorted(cfg.input_dir.glob("**/*.ifc")) if scan else list(args.ifcs or [])
 
         logger.info("Document files   : %d", len(pdfs))
         for p in pdfs:
@@ -388,17 +451,25 @@ def main() -> int:
         logger.info("IFC files found  : %d", len(ifcs))
         for p in ifcs:
             logger.info("  %s", p)
+        log_estimate(cfg, len(pdfs), len(ifcs),
+                     AECPipeline(cfg).supervised_count(pdfs))
+        for message in missing_keys(cfg, active_steps(cfg, len(pdfs), len(ifcs))):
+            logger.warning(message)
         return 0
 
     # ── Full pipeline run ────────────────────────────────────────────────
     from .pipeline import AECPipeline  # deferred import
 
     pipeline = AECPipeline(cfg)
-    pipeline.run(
-        pdf_files=args.pdfs or None,
-        ifc_files=args.ifcs or None,
-        only_new=args.only_new,
-    )
+    try:
+        pipeline.run(
+            pdf_files=args.pdfs or None,
+            ifc_files=args.ifcs or None,
+            only_new=args.only_new,
+        )
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        return 1
     return 0
 
 

@@ -19,7 +19,8 @@ behaviour (procedure, terminology, structure, refusal) is trained in.
 See RAFT (Zhang et al., 2024) for the distractor formulation.
 
 Tasks are declared in config.json under ``sft_tasks``; this module supplies
-the defaults and validates whatever the config provides.
+the defaults and validates whatever the config provides. ``sft_task_set`` names
+a group of them, so one config can serve several use cases (resolve_tasks).
 """
 from __future__ import annotations
 
@@ -247,6 +248,54 @@ def load_tasks(raw: Any) -> List[SFTTask]:
         tasks.append(SFTTask(name, mode, str(template), weight,
                              str(item.get("model") or ""), verifiers))
     return tasks
+
+
+# One group per kcbench use case that trains on text; uc3 (BIM vs. site photo)
+# is the VLM track and is configured by vlm_tasks. Each group reuses the task
+# templates above and differs only in which ones run and how often.
+DEFAULT_SFT_TASK_SETS: Dict[str, List[Any]] = {
+    "uc1_safety": ["regulation_qa", "procedure"],
+    "uc2_rebar_spec": ["regulation_qa", "reasoning"],
+    "uc4_faithfulness": ["grounded_rag", "refusal", "regulation_qa"],
+    "uc5_incident": ["reasoning", "procedure"],
+    "uc6_verdict": ["reasoning"],
+    "uc7_requirement": ["regulation_qa", "procedure"],
+    "uc8_citation": ["regulation_qa", "structure"],
+}
+
+
+def task_sets(config) -> Dict[str, List[Any]]:
+    """Built-in sets, overridden or extended by ``sft_task_sets``."""
+    return {**DEFAULT_SFT_TASK_SETS, **(config.sft_task_sets or {})}
+
+
+def resolve_tasks(config) -> List[SFTTask]:
+    """The tasks this run uses: ``sft_tasks``, narrowed to ``sft_task_set``.
+
+    A set entry is a task name, or an object whose keys replace those of the
+    task it names ({"name": "reasoning", "weight": 2}); an object under a new
+    name must be a complete task. Names are looked up in ``sft_tasks`` first,
+    then in the built-in tasks.
+    """
+    if not config.sft_task_set:
+        return load_tasks(config.sft_tasks)
+    sets = task_sets(config)
+    if config.sft_task_set not in sets:
+        raise ValueError(f"sft_task_set '{config.sft_task_set}' is not defined; "
+                         f"available: {', '.join(sorted(sets))}")
+    known = {t["name"]: t for t in DEFAULT_SFT_TASKS}
+    known.update({t["name"]: t for t in config.sft_tasks or [] if t.get("name")})
+    entries = []
+    for entry in sets[config.sft_task_set]:
+        own = entry if isinstance(entry, dict) else {"name": str(entry)}
+        base = known.get(own.get("name"), {})
+        if not base and "template" not in own:
+            raise ValueError(f"sft_task_sets['{config.sft_task_set}']: "
+                             f"unknown task '{own.get('name')}'")
+        entries.append({**base, **own})
+    if not entries:
+        raise ValueError(f"sft_task_sets['{config.sft_task_set}'] is empty")
+    return load_tasks(entries)
 
 
 def eligible_tasks(tasks: List[SFTTask], source: str,

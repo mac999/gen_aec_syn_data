@@ -1,6 +1,6 @@
 # v0.5.4 release report
 
-Dataset built with `config_v054.json` (mirrored by `config.json`) on the
+Dataset built with `config_v054.json` on the
 reference corpus of 2,276 files; 1,958 PDFs went to the text pipeline and
 311 IFC models to the VLM pipeline. This note records what changed, what the
 run produced, and the checks the output passed.

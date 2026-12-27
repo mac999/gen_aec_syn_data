@@ -6,6 +6,9 @@ bak/
 __pycache__/
 *.pyc
 
+# API keys
+.env
+
 # Packaging build artifacts
 build/
 dist/

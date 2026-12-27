@@ -1,14 +1,11 @@
 """
-sLLM synthesis engine — Ollama, llama-server, and Gemini backends.
+sLLM synthesis engine — turns document chunks into QA samples.
 
-Method 2: qa_per_chunk > 1  → single LLM call produces N QA pairs per chunk.
-Method 3: llm_backend="llamaserver" → OpenAI-compatible API with
-          response_format=json_object (grammar-enforced) and
-          ThreadPoolExecutor parallel inference.
-Method 4: llm_backend="gemini" → Google Gemini API with
-          response_mime_type="application/json" (JSON-enforced output).
-          Requires: pip install google-genai
-          Set GEMINI_API_KEY env var or --gemini-api-key.
+One LLM call produces ``qa_per_chunk`` pairs per chunk, and ``llm_parallel``
+chunks run at once. The call itself goes through llm_client.LLMClient, so
+``llm_backend`` picks Ollama, llama-server, Gemini, Anthropic or OpenAI without
+this module knowing the difference; each is asked for JSON output where it
+supports a JSON mode.
 """
 from __future__ import annotations
 
@@ -19,11 +16,7 @@ from pathlib import Path
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional
-
-import os
-
-import requests
+from typing import Dict, List, Optional
 
 import string
 
@@ -33,8 +26,9 @@ from .config import (
     SFT_TEMPLATE_PLACEHOLDERS,
     PipelineConfig,
 )
+from .llm_client import LLMClient, LLMFatalError
 from .raft import build_context
-from .sft_tasks import SFTTask, load_tasks, select_task, eligible_tasks
+from .sft_tasks import SFTTask, eligible_tasks, resolve_tasks, select_task
 from .verifiers import (checks_for, cited_articles, citations_in,
                         measured_values, verify, verify_numbers)
 from .schemas import DocumentChunk, EvidenceBlock, SFTInput, SFTInputMetadata, SFTOutput, SFTSample
@@ -154,21 +148,16 @@ def _extract_json_object(raw: str) -> Optional[Dict]:
 
 class SLLM_SFT_Engine:
     """
-    Multi-backend sLLM synthesis engine.
-
-    Backends:
-      "ollama"      — LangChain + Ollama (original, sequential or parallel).
-      "llamaserver" — Direct HTTP to llama-server /v1/chat/completions with
-                      response_format=json_object for grammar-enforced JSON.
+    sLLM synthesis engine; the backend is whatever ``llm_backend`` names.
 
     Set config.llm_parallel > 1 to run concurrent workers (most effective
     with llama-server started as: llama-server --parallel <N>).
     """
 
-    def __init__(self, config: PipelineConfig) -> None:
+    def __init__(self, config: PipelineConfig,
+                 llm: Optional[LLMClient] = None) -> None:
         self.config = config
-        self._llm: Optional[Any] = None        # lazily-built Ollama LLM
-        self._llm_lock = threading.Lock()      # guard lazy init
+        self.llm = llm or LLMClient(config)
         self._counter_lock = threading.Lock()  # guard sample counter + file
         self._sample_counter = 0
         self._doc_counters: dict = {}
@@ -189,7 +178,7 @@ class SLLM_SFT_Engine:
             config.sft_negative_prompt_template or DEFAULT_SFT_NEGATIVE_PROMPT_TEMPLATE,
         )
 
-        self._tasks = load_tasks(getattr(config, "sft_tasks", None))
+        self._tasks = resolve_tasks(config)
         self._task_of_chunk: dict = {}
         # The task object, not just its name: the writer needs the retrieval
         # mode to decide whether an empty context is correct or a loss.
@@ -199,7 +188,6 @@ class SLLM_SFT_Engine:
         # block, and for the refusal task the golden chunk is deliberately
         # absent from it — chunk.text would be exactly the wrong substitute.
         self._context_of_chunk: dict = {}
-        self._llm_by_model: dict = {}
         # Kept so the DPO stage can derive preference pairs from this run
         # without re-reading the JSONL.
         self.samples: List[SFTSample] = []
@@ -476,13 +464,7 @@ class SLLM_SFT_Engine:
         last_error: Optional[Exception] = None
         for attempt in range(1, self.config.llm_max_retries + 1):
             try:
-                if self.config.llm_backend == "llamaserver":
-                    raw = self._call_llamaserver(prompt_text)
-                elif self.config.llm_backend == "gemini":
-                    raw = self._call_gemini(prompt_text)
-                else:
-                    raw = self._call_ollama(
-                        prompt_text, task.model if task else "")
+                raw = self._call_llm(prompt_text, task.model if task else "")
                 samples = self._parse_multi_output(raw, chunk, negative)
                 samples = self._gate_samples(samples, chunk, task)
                 if samples:
@@ -495,6 +477,9 @@ class SLLM_SFT_Engine:
                                 samples.append(twin)
                                 break  # one twin per chunk keeps the ratio meaningful
                     return samples
+            except LLMFatalError as exc:
+                last_error = exc
+                break  # a rejected key or unknown model fails the same way again
             except Exception as exc:
                 last_error = exc
                 logger.warning(
@@ -504,115 +489,33 @@ class SLLM_SFT_Engine:
                 )
                 time.sleep(attempt)
         logger.error(
-            "All retries exhausted chunk %d '%s': %s",
+            "Giving up on chunk %d '%s': %s",
             chunk.chunk_index, chunk.doc_id, last_error,
         )
         return []
 
-    # ── Ollama backend ──────────────────────────────────────────────────────
+    # ── LLM call ────────────────────────────────────────────────────────────
 
-    def _call_ollama(self, prompt_text: str, model: str = "") -> str:
-        self._ensure_ollama_llm(model)
-        return self._llm.invoke(prompt_text)
-
-    def _ensure_ollama_llm(self, model: str = "") -> None:
-        """Open (and cache) an Ollama client for *model* or the run default."""
-        name = model or self.config.ollama_model
-        with self._llm_lock:
-            if self._llm_by_model.get(name) is not None:
-                self._llm = self._llm_by_model[name]
-                return
-            logger.info(
-                "Initialising Ollama: %s @ %s",
-                name, self.config.ollama_base_url,
-            )
+    def _call_llm(self, prompt_text: str, model: str = "") -> str:
+        """One completion on ``llm_backend``; *model* overrides its default."""
+        cfg = self.config
+        ollama = cfg.llm_backend == "ollama"
+        return self.llm.complete(
+            prompt_text, step="sft", backend=cfg.llm_backend, model=model,
+            json_mode=cfg.ollama_json_mode if ollama else True,
+            temperature=cfg.ollama_temperature,
+            # On qwen3 the thinking channel otherwise consumes the whole
+            # num_predict budget and the answer channel comes back empty —
+            # measured on this prompt: 2048 tokens spent, 0 characters returned.
+            think=False,
             # Generation limits are set here rather than left to the model's
             # defaults. Ollama otherwise opens the model at its full trained
             # context (262 144 for qwen3), reserving tens of GB of KV cache,
             # and caps output at a length this prompt's nested schema exceeds —
             # a truncated reply is unparseable JSON.
-            opts = {
-                "num_ctx": self.config.ollama_num_ctx,
-                "num_predict": self.config.ollama_num_predict,
-            }
-            # Grammar-enforced JSON, matching what the llamaserver and gemini
-            # backends already ask for.
-            if self.config.ollama_json_mode:
-                opts["format"] = "json"
-
-            try:
-                from langchain_ollama import OllamaLLM as _Ollama  # noqa: PLC0415
-                # reasoning=False maps to Ollama's "think": false. On qwen3 the
-                # thinking channel otherwise consumes the whole num_predict
-                # budget and the answer channel comes back empty — measured on
-                # this prompt: 2048 tokens spent, 0 characters returned.
-                llm = _Ollama(
-                    model=name,
-                    base_url=self.config.ollama_base_url,
-                    temperature=self.config.ollama_temperature,
-                    reasoning=False,
-                    **opts,
-                )
-            except (ImportError, TypeError):
-                from langchain_community.llms import Ollama as _Ollama  # noqa: PLC0415
-                llm = _Ollama(
-                    model=name,
-                    base_url=self.config.ollama_base_url,
-                    temperature=self.config.ollama_temperature,
-                    **opts,
-                )
-            # The prompt is rendered per call (positive/negative varies per
-            # chunk), so cache only the LLM and invoke it with the finished text.
-            self._llm = llm
-            self._llm_by_model[name] = llm
-            logger.info("Ollama LLM ready: %s", name)
-
-    # ── Gemini backend ──────────────────────────────────────────────────────
-
-    def _call_gemini(self, prompt_text: str) -> str:
-        """Call Google Gemini API with JSON-enforced output."""
-        try:
-            from google import genai  # noqa: PLC0415
-            from google.genai import types  # noqa: PLC0415
-        except ImportError as exc:
-            raise ImportError(
-                "google-genai is required: pip install google-genai"
-            ) from exc
-
-        api_key = (
-            self.config.gemini_api_key
-            or os.environ.get("GEMINI_API_KEY", "")
+            options={"num_ctx": cfg.ollama_num_ctx,
+                     "num_predict": cfg.ollama_num_predict},
         )
-        if not api_key:
-            raise ValueError(
-                "Gemini API key not set. Use --gemini-api-key or set GEMINI_API_KEY env var."
-            )
-
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=self.config.gemini_model,
-            contents=prompt_text,
-            config=types.GenerateContentConfig(
-                temperature=self.config.ollama_temperature,
-                response_mime_type="application/json",
-            ),
-        )
-        return response.text
-
-    # ── llama-server backend ────────────────────────────────────────────────
-
-    def _call_llamaserver(self, prompt_text: str) -> str:
-        """POST to llama-server /v1/chat/completions with json_object mode."""
-        url = f"{self.config.llama_server_url.rstrip('/')}/v1/chat/completions"
-        payload = {
-            "model": "local",
-            "messages": [{"role": "user", "content": prompt_text}],
-            "temperature": self.config.ollama_temperature,
-            "response_format": {"type": "json_object"},  # grammar-enforced JSON
-        }
-        resp = requests.post(url, json=payload, timeout=120)
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
 
     # ── Output parsing ──────────────────────────────────────────────────────
 

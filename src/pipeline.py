@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import logging
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
 from .config import PipelineConfig
 from .ifc_processor import IFCProcessor
+from .llm_client import (HOSTED, LLMClient, active_steps, log_estimate,
+                         missing_keys, step_backend)
 from .pdf_extractor import PDFExtractor
 from .doc_routing import classify, extract_provenance, match_rule
 from .routing_classifier import EmbeddingRouter
@@ -42,16 +45,20 @@ class AECPipeline:
 
     def __init__(self, config: PipelineConfig) -> None:
         self.config = config
+        self._holdout_cache: Optional[set] = None
+        self._holdout_skipped = 0
+        # Shared by every engine, so token usage adds up in one place.
+        self.llm = LLMClient(config)
         self.pdf_extractor = PDFExtractor(config)
         self.ifc_processor = IFCProcessor(config)
-        self.sllm_sft_engine = SLLM_SFT_Engine(config)
-        self.sllm_dapt_engine = SLLM_DAPT_Engine(config)
-        self.vlm_engine = VLMEngine(config)
+        self.sllm_sft_engine = SLLM_SFT_Engine(config, self.llm)
+        self.sllm_dapt_engine = SLLM_DAPT_Engine(config, self.llm)
+        self.vlm_engine = VLMEngine(config, self.llm)
         self.dpo_engine = DPOEngine(config)
         self.rag_engine = RAGEngine(config)
         self.star_engine = STaREngine(config)
         self.rlvr_engine = RLVREngine(config)
-        self.routing_classifier = EmbeddingRouter(config)
+        self.routing_classifier = EmbeddingRouter(config, self.llm)
 
     def run(
         self,
@@ -110,10 +117,35 @@ class AECPipeline:
             )
             return
 
+        # A missing key would otherwise surface only after extraction, or
+        # after hours of image synthesis on the VLM side.
+        steps = active_steps(self.config, len(pdfs), len(ifcs))
+        missing = missing_keys(self.config, steps)
+        if missing:
+            raise RuntimeError(" ".join(missing))
+        if any(step_backend(self.config, s) in HOSTED for s in steps):
+            log_estimate(self.config, len(pdfs), len(ifcs),
+                         self.supervised_count(pdfs))
+
+        started = datetime.now().isoformat(timespec="seconds")
+        try:
+            self._run_files(pdfs, ifcs)
+        finally:
+            # Also after an interrupted run: the tokens are spent either way.
+            self.llm.log_usage()
+            self.llm.save_usage(self.config.output_dir / "llm_usage.json", started)
+
+    def supervised_count(self, pdfs: List[Path]) -> int:
+        """How many of *pdfs* are not benchmark holdout documents."""
+        keys = self._holdout_keys()
+        return sum(self._holdout_key_for(p) not in keys for p in pdfs)
+
+    def _run_files(self, pdfs: List[Path], ifcs: List[Path]) -> None:
         # ── sLLM branch (PDF → JSONL) ──────────────────────────────────
         sft_total = 0
         for pdf_path in pdfs:
             sft_total += self._process_pdf(pdf_path)
+            self._stop_if_unusable("sft", pdf_path)
 
         if pdfs:
             logger.info(
@@ -125,6 +157,7 @@ class AECPipeline:
         vlm_total = 0
         for ifc_path in ifcs:
             vlm_total += self._process_ifc(ifc_path)
+            self._stop_if_unusable("vlm", ifc_path)
 
         if ifcs:
             logger.info(
@@ -138,6 +171,18 @@ class AECPipeline:
             logger.info("Holdout filter withheld SFT/STaR/DPO/RLVR for %d "
                         "document(s)", self._holdout_skipped)
         logger.info("=" * 60)
+
+    def _stop_if_unusable(self, step: str, path: Path) -> None:
+        """Abort once the API has rejected the key or run out of quota.
+
+        Every later file would come out empty, and --only-new would then treat
+        those files as done.
+        """
+        reason = self.llm.unusable(step_backend(self.config, step))
+        if reason:
+            raise RuntimeError(
+                f"{reason}. Stopped at '{path.name}', whose output may be "
+                "incomplete: delete its folder before re-running with --only-new.")
 
     def _process_pdf(self, pdf_path: Path) -> int:
         logger.info("[PDF] Processing: %s", pdf_path.name)
@@ -154,6 +199,8 @@ class AECPipeline:
         mode = self.config.dataset_mode
         want_sft = mode in ("sft", "both", "dpo", "star", "rlvr", "all")
         want_dapt = mode in ("dapt", "both", "all")
+        if self.config.llm_backend == "none":
+            want_sft = False
         want_dpo = mode in ("dpo", "all")
         want_star = mode in ("star", "all")
         want_rlvr = mode in ("rlvr", "all")

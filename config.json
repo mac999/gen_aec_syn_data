@@ -1,6 +1,6 @@
 {
-  "input_dir": "../train_data_v052/data",
-  "output_dir": "../train_data_v054/train_data",
+  "input_dir": "input",
+  "output_dir": "output",
   "dataset_mode": "all",
   "llm_backend": "ollama",
   "llm_parallel": 8,
@@ -16,6 +16,10 @@
   "ollama_json_mode": true,
   "gemini_api_key": "",
   "gemini_model": "gemini-2.5-flash",
+  "anthropic_api_key": "",
+  "anthropic_model": "claude-sonnet-5-6",
+  "openai_api_key": "",
+  "openai_model": "gpt-6.1-terra",
   "llama_server_url": "http://localhost:8080",
   "chunk_min_size": 500,
   "chunk_max_size": 700,
@@ -88,6 +92,8 @@
   "vlm_ollama_base_url": "",
   "vlm_output_temperature": 0.2,
   "vlm_output_timeout": 180,
+  "vlm_answer_prompt_template": "{instruction}\n\n참고용 BIM 요소 속성(정답 판단의 근거로 활용):\n{bim_context}\n\n아래 JSON 형식으로만 응답하라 (마크다운/추가 텍스트 없이):\n{{\"answer\": \"<한국어 설명>\", \"label\": \"<{labels}>\", \"evidence\": [\"<근거1>\", \"<근거2>\"]}}",
+  "vlm_empty_context_text": "(제공된 속성 없음)",
   "vlm_context_max_elements": 10,
   "vlm_write_bim_catalog": true,
   "vlm_tasks": [
@@ -243,6 +249,8 @@
       "template": "You generate Korean AEC training data. Write questions and answers in Korean.\n\nBelow are several passages; only some are relevant. Write {n} question-answer pairs answerable from the relevant passages only.\n\nAnswer rules:\n- Each answer is 2-4 complete sentences and self-contained: state the rule, the condition it applies under, and the consequence or required action.\n- The section or clause numbers this passage carries are: {sections}. Name one of them inside the answer text itself, written exactly as listed (e.g. \"1.2.2에 따르면 ...\", \"제12조의2에 따라 ...\"), and put the same string in evidence.section. A reference that appears only in evidence.section does not count. Never cite a number that is not in the list; if the list says none, cite nothing and leave evidence.section empty.\n- Copy numeric values and their units exactly as written in the passage. Never state a number that does not appear in the passage.\n- Vary the question style across the {n} pairs (definition, criterion, procedure, consequence).\n\nRAG-specific rules:\n- Each answer starts by naming the supporting passage (e.g. \"[Passage 2]에 따르면\"), then gives the answer with its clause number.\n- Ignore the unrelated passages — do not mention their content.\n- Leave input.context empty; the pipeline attaches the passages.\n- final_label is always \"answerable\".\n\nPassages (doc_id={doc_id}, chunk={chunk_index}):\n---\n{text}\n---\n\nRespond with valid JSON only, no markdown fence:\n{{\"qa_pairs\": [{{\"instruction\": \"<question in Korean>\", \"input\": {{\"context\": \"\", \"metadata\": {{\"project_type\": \"<건축|교량|터널|도로|댐|기타>\", \"language\": \"ko\"}}}}, \"output\": {{\"answer\": \"<answer in Korean>\", \"evidence\": [{{\"doc_id\": \"{doc_id}\", \"section\": \"<clause number exactly as cited in the answer>\"}}], \"final_label\": \"answerable\"}}, \"domain_tags\": [\"<tag>\", \"<tag>\"], \"source_doc_ids\": [\"{doc_id}\"]}}]}}"
     }
   ],
+  "sft_task_set": "",
+  "sft_task_sets": {},
   "raft_distractors": 3,
   "dpo_rejection_kinds": [
     "unsupported",
@@ -265,7 +273,7 @@
   "star_task_share_cap": {
     "refusal": 0.08
   },
-  "holdout_file": "../kcbench/ground_truth_v053/holdout.json",
+  "holdout_file": "",
   "routing_classifier": {
     "_comment": "Content labels for corpus_routes' embed_label condition. Examples are drawn from the corpus being routed and the model's task prefix is mandatory: invented prototypes without it scored 53% (chance), these score 96% at margin 0.01 with 23% deferred to the llm stage.",
     "model": "nomic-embed-text",

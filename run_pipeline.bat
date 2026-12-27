@@ -60,7 +60,7 @@ REM --- 2. Optional: warn if ComfyUI unreachable ------------------------------
 curl -sf "%COMFY_URL%/system_stats" >nul 2>nul
 if errorlevel 1 (
   echo NOTE: ComfyUI not reachable at %COMFY_URL%. VLM site-photo synthesis will
-  echo       fall back to copying the BIM render. Start ComfyUI for real photos.
+  echo       skip its views unless vlm_allow_render_copy_fallback is on.
 )
 
 REM --- 3. Python environment -------------------------------------------------

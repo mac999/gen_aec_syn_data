@@ -19,13 +19,11 @@ by a ControlNet depth hint while the latent starts empty, which lets the prompt
 decide every surface. Set ``vlm_init_from_render`` to restore the old
 behaviour.
 
-If ComfyUI is unreachable the engine falls back to copying the BIM render as
-the "site photo" so the pipeline can still produce structurally-valid VLM
-records for manual review.
+If ComfyUI is unreachable the view is skipped. ``vlm_allow_render_copy_fallback``
+restores the old behaviour of copying the BIM render in place of the site photo.
 """
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
@@ -36,11 +34,33 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import requests
-from .config import PipelineConfig
+from .config import DEFAULT_VLM_ANSWER_PROMPT_TEMPLATE, PipelineConfig
+from .llm_client import LLMClient, LLMError, backend_model, step_backend
 from .schemas import IFCElementInfo, VLMMetadata, VLMOutput, VLMSample
 from .sllm_sft_engine import _extract_json_object  # reuse robust JSON recovery
 
 logger = logging.getLogger("AEC_Pipeline.vlm_engine")
+
+VISION_BACKENDS = ("ollama", "gemini", "anthropic", "openai")
+
+
+def _validate_answer_template(template: str) -> str:
+    """Return *template* if it formats and carries {instruction}, else raise.
+
+    Checked before the run, since a stray brace in config.json would otherwise
+    surface only after the renders and site photos have been made.
+    """
+    try:
+        shown = template.format(instruction="<i>", bim_context="", labels="")
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ValueError(
+            "vlm_answer_prompt_template: use only {instruction}, {bim_context} "
+            f"and {{labels}}, and write literal braces as {{{{ }}}} ({exc!r})"
+        ) from exc
+    if "<i>" not in shown:
+        raise ValueError("vlm_answer_prompt_template must contain {instruction}")
+    return template
+
 
 def _fmt_prompt(template: str, **fields: str) -> str:
     """Substitute {project_type}/{trade_type}/{view_type} without dying on typos."""
@@ -188,8 +208,13 @@ class VLMEngine:
     Falls back gracefully when ComfyUI is not running.
     """
 
-    def __init__(self, config: PipelineConfig) -> None:
+    def __init__(self, config: PipelineConfig,
+                 llm: Optional[LLMClient] = None) -> None:
         self.config = config
+        self.llm = llm or LLMClient(config)
+        self._answer_template = _validate_answer_template(
+            config.vlm_answer_prompt_template
+            or DEFAULT_VLM_ANSWER_PROMPT_TEMPLATE)
         self._comfyui_available: Optional[bool] = None
         self._resolved_controlnet: Optional[str] = None
         self._resolved_checkpoint: Optional[str] = None
@@ -669,7 +694,7 @@ class VLMEngine:
             return f"images/site_photo/{site_photo_path.name}", site_photo_path
         raise ValueError(f"Unknown vlm_tasks image token: {token!r} (use 'bim'/'site')")
 
-    def _provenance(self) -> dict:
+    def _provenance(self, model: str = "") -> dict:
         """
         Generation record embedded in every sample. The alternative — recovering
         which model labelled a record from the config.json git history — was
@@ -678,10 +703,11 @@ class VLMEngine:
         """
         from . import __version__  # noqa: PLC0415 — avoid a cycle at import time
         cfg = self.config
+        backend = step_backend(cfg, "vlm")
         return {
             "pipeline_version": __version__,
             "vlm_backend": cfg.vlm_output_backend,
-            "vlm_model": cfg.vlm_ollama_model,
+            "vlm_model": model or backend_model(cfg, backend, vision=True),
             "vlm_temperature": cfg.vlm_output_temperature,
             "sd_base_model": cfg.sd_base_model,
             "controlnet_model": cfg.controlnet_model,
@@ -742,7 +768,7 @@ class VLMEngine:
                     trade_type=trade_type,
                     view_type=view_type,
                     camera=camera,
-                    provenance=self._provenance(),
+                    provenance=self._provenance(str(task.get("model") or "")),
                 ),
                 instruction=instruction,
                 output=output,
@@ -842,27 +868,19 @@ class VLMEngine:
         model: str = "",
     ) -> VLMOutput:
         """
-        Produce output via the configured backend, mirroring the sLLM engine's
-        backend choices so the two stay consistent:
-          "ollama" (alias "vlm") — Ollama vision model (default)
-          "gemini"               — Gemini multimodal API (same key as sLLM)
-          "template"/other       — no model; honest-empty placeholder
-        llama-server is sLLM-text-only and is not used for VLM vision output.
+        Produce output via ``vlm_output_backend``: a vision model on "ollama"
+        (alias "vlm"), "gemini", "anthropic" or "openai", or "template" for no
+        model and an honest-empty placeholder. llama-server is text-only here.
         """
-        backend = self.config.vlm_output_backend
-        prompt = self._build_vlm_prompt(instruction, bim_context, labels)
-        out: Optional[VLMOutput] = None
-        if backend in ("ollama", "vlm"):
-            out = self._generate_output_via_ollama(image_paths, prompt, model)
-        elif backend == "gemini":
-            out = self._generate_output_via_gemini(image_paths, prompt)
-        elif backend not in ("template", "none", ""):
-            logger.warning("Unknown vlm_output_backend %r — using template output", backend)
-
-        if out is not None:
-            return out
-        if backend in ("ollama", "vlm", "gemini"):
+        backend = step_backend(self.config, "vlm")
+        if backend in VISION_BACKENDS:
+            prompt = self._build_vlm_prompt(instruction, bim_context, labels)
+            out = self._generate_output(backend, image_paths, prompt, model)
+            if out is not None:
+                return out
             logger.warning("VLM output generation failed for %s — using empty fallback", task_type)
+        elif backend != "template":
+            logger.warning("Unknown vlm_output_backend %r — using template output", backend)
         # Template / fallback: leave a clearly-empty, honest placeholder rather
         # than a fabricated answer. label 'unknown' == not asserted.
         return VLMOutput(answer="", label="unknown", evidence=[])
@@ -871,15 +889,10 @@ class VLMEngine:
         self, instruction: str, bim_context: str, labels: Optional[List[str]]
     ) -> str:
         """Shared prompt for every VLM backend (label vocabulary injected)."""
-        label_opts = "|".join(labels or self._DEFAULT_LABELS)
-        return (
-            f"{instruction}\n\n"
-            "참고용 BIM 요소 속성(정답 판단의 근거로 활용):\n"
-            f"{bim_context or '(제공된 속성 없음)'}\n\n"
-            "아래 JSON 형식으로만 응답하라 (마크다운/추가 텍스트 없이):\n"
-            '{"answer": "<한국어 설명>", '
-            f'"label": "<{label_opts}>", '
-            '"evidence": ["<근거1>", "<근거2>"]}'
+        return self._answer_template.format(
+            instruction=instruction,
+            bim_context=bim_context or self.config.vlm_empty_context_text,
+            labels="|".join(labels or self._DEFAULT_LABELS),
         )
 
     @staticmethod
@@ -898,74 +911,25 @@ class VLMEngine:
             evidence=[str(e) for e in evidence][:8],
         )
 
-    def _generate_output_via_ollama(
-        self, image_paths: List[Path], prompt: str, model: str = ""
+    def _generate_output(
+        self, backend: str, image_paths: List[Path], prompt: str, model: str = ""
     ) -> Optional[VLMOutput]:
-        """Call the Ollama vision model (/api/chat). None on any failure."""
+        """Ask the vision model about the images. None on any failure."""
         try:
-            images_b64 = [
-                base64.b64encode(p.read_bytes()).decode("ascii") for p in image_paths
-            ]
+            images = [p.read_bytes() for p in image_paths]
         except OSError as exc:
             logger.warning("Could not read image for VLM call: %s", exc)
             return None
-        # Dedicated VLM endpoint if set, else the shared text/LLM Ollama server.
-        base_url = self.config.vlm_ollama_base_url or self.config.ollama_base_url
-        url = f"{base_url.rstrip('/')}/api/chat"
-        payload = {
-            "model": model or self.config.vlm_ollama_model,
-            "stream": False,
-            "format": "json",
-            "messages": [{"role": "user", "content": prompt, "images": images_b64}],
-            "options": {"temperature": self.config.vlm_output_temperature},
-        }
         try:
-            resp = requests.post(url, json=payload, timeout=self.config.vlm_output_timeout)
-            resp.raise_for_status()
-            raw = resp.json().get("message", {}).get("content", "")
-        except (requests.RequestException, ValueError) as exc:
-            logger.warning("Ollama VLM call failed: %s", exc)
-            return None
-        return self._parse_vlm_json(raw)
-
-    def _generate_output_via_gemini(
-        self, image_paths: List[Path], prompt: str
-    ) -> Optional[VLMOutput]:
-        """
-        Call the Gemini multimodal API — same key/model as the sLLM gemini
-        backend (`gemini_api_key`, `gemini_model`). None on any failure.
-        """
-        try:
-            from google import genai            # noqa: PLC0415
-            from google.genai import types      # noqa: PLC0415
-        except ImportError:
-            logger.warning("google-genai not installed; cannot use gemini VLM backend")
-            return None
-        api_key = self.config.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
-        if not api_key:
-            logger.warning("Gemini API key not set (gemini_api_key / GEMINI_API_KEY)")
-            return None
-        try:
-            parts = [
-                types.Part.from_bytes(data=p.read_bytes(), mime_type="image/png")
-                for p in image_paths
-            ]
-        except OSError as exc:
-            logger.warning("Could not read image for Gemini VLM call: %s", exc)
-            return None
-        try:
-            client = genai.Client(api_key=api_key)
-            response = client.models.generate_content(
-                model=self.config.gemini_model,
-                contents=[*parts, prompt],
-                config=types.GenerateContentConfig(
-                    temperature=self.config.vlm_output_temperature,
-                    response_mime_type="application/json",
-                ),
+            raw = self.llm.complete(
+                prompt, step="vlm", backend=backend, model=model, images=images,
+                json_mode=True, temperature=self.config.vlm_output_temperature,
+                timeout=self.config.vlm_output_timeout,
+                # Dedicated VLM endpoint if set, else the shared Ollama server.
+                base_url=self.config.vlm_ollama_base_url,
             )
-            raw = response.text
-        except Exception as exc:  # SDK raises various error types
-            logger.warning("Gemini VLM call failed: %s", exc)
+        except (LLMError, requests.RequestException) as exc:
+            logger.warning("VLM call failed: %s", exc)
             return None
         return self._parse_vlm_json(raw)
 

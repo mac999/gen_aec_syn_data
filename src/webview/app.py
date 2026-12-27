@@ -220,12 +220,21 @@ def create_app(config, config_path: Optional[Path] = None,
     @app.get("/api/config/raw")
     def config_raw():
         if ctx.config_path and ctx.config_path.exists():
-            return jsonify({"path": str(ctx.config_path),
-                            "text": ctx.config_path.read_text(encoding="utf-8")})
+            text = ctx.config_path.read_text(encoding="utf-8")
+            try:
+                data = json.loads(text)
+                masked = options.mask_secrets(data)
+                if masked != data:
+                    text = json.dumps(masked, indent=2, ensure_ascii=False)
+            except (ValueError, AttributeError):
+                # Unparseable, so a key in it cannot be told apart.
+                text = "(config file is not a valid JSON object)"
+            return jsonify({"path": str(ctx.config_path), "text": text})
         data = {k: str(v) if isinstance(v, Path) else v
                 for k, v in ctx.config.__dict__.items()}
         return jsonify({"path": "",
-                        "text": json.dumps(data, indent=2, ensure_ascii=False)})
+                        "text": json.dumps(options.mask_secrets(data), indent=2,
+                                           ensure_ascii=False)})
 
     @app.post("/api/config")
     def config_post():
