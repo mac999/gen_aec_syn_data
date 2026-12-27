@@ -96,7 +96,7 @@ class AECPipeline:
                               for f in self._discover(self.config.input_dir, ext)])
         ifcs = ifc_files or ([] if explicit else self._discover(self.config.input_dir, ".ifc"))
 
-        logger.info("Found %d PDF(s) and %d IFC file(s) in %s",
+        logger.info("Found %d document(s) and %d IFC file(s) in %s",
                     len(pdfs), len(ifcs), self.config.input_dir)
 
         if only_new:
@@ -112,7 +112,7 @@ class AECPipeline:
         if not pdfs and not ifcs:
             logger.warning(
                 "No input files found in '%s'. "
-                "Place PDF or IFC files there and re-run.",
+                "Place PDF, HWPX or IFC files there and re-run.",
                 self.config.input_dir,
             )
             return

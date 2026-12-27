@@ -61,7 +61,7 @@ This pipeline automates the full synthesis loop:
 
 ```
                                  ┌─ SFT  ─► QA pairs   (LLM)    ─► output/<pdf>/sllm_training_data.jsonl
-PDF Documents  ──►  Text Chunks ─┤
+PDF / HWPX     ──►  Text Chunks ─┤
                                  └─ DAPT ─► raw corpus (no LLM) ─► output/<pdf>/dapt_training_data.jsonl
 IFC 3D Models  ──►  BIM Renders + Depth Maps ──► ComfyUI ControlNet ─► output/<ifc>/vlm_training_data.jsonl + Images
 ```
@@ -108,6 +108,7 @@ screen, edit the generation options and re-run without leaving the browser.
 | Feature                      | Detail                                                                                        |
 | ---------------------------- | --------------------------------------------------------------------------------------------- |
 | **PDF Extraction**     | PyMuPDF paragraph-aware chunking + text normalisation (vertical-type folding, TOC/page-furniture removal) |
+| **HWPX Input**         | `.hwpx` (KS X 6101) documents are read directly from the section XML — paragraphs, tables, captions, footnotes and text boxes — and share the PDF chunking path; no extra dependency |
 | **OCR Fallback**       | Scanned PDFs (no text layer) are rasterised and read with EasyOCR, then follow the normal chunking path — fires only when text extraction finds nothing |
 | **SFT / DAPT Modes**   | `--dataset sft\|dapt\|both` — QA pairs (LLM) and/or raw domain corpus                        |
 | **sLLM Synthesis**     | Ollama, llama-server, Gemini, Anthropic or OpenAI — multi-QA per chunk, explicit context/output limits |
@@ -142,7 +143,7 @@ gen_aec_syn_data/
 ├── .env.example             # Template for .env
 ├── requirements.txt
 ├── pyproject.toml           # Packaging; exposes the `aec-pipeline` console script
-├── input/                   # Drop PDF / IFC files here
+├── input/                   # Drop PDF / HWPX / IFC files here
 ├── output/                  # Auto-created; one sub-folder per input file
 │   ├── <pdf-stem>/
 │   │   ├── sllm_training_data.jsonl   # SFT (QA pairs)
@@ -164,6 +165,7 @@ gen_aec_syn_data/
     ├── config.py            # PipelineConfig dataclass + config.json loader
     ├── schemas.py           # Pydantic schemas — SFTSample, DAPTSample, VLMSample
     ├── pdf_extractor.py     # PyMuPDF chunker
+    ├── hwpx_extractor.py    # HWPX section XML reader (standard library only)
     ├── ifc_processor.py     # IfcOpenShell + z-buffer renderer / depth rasteriser
     ├── sllm_sft_engine.py   # SFT synthesis (QA pairs)
     ├── llm_client.py        # All LLM calls: backends, rate limits, usage, cost
@@ -696,7 +698,21 @@ python main.py --pdf input/building_code.pdf --ifc input/office_tower.ifc
 
 ```bash
 python main.py --pdf input/regulation.pdf
+python main.py --hwpx input/specification.hwpx
 ```
+
+HWPX files in `input/` are picked up by the scan along with PDFs
+(`input_extensions`, default `[".pdf", ".hwpx"]`). Notes on HWPX:
+
+- HWPX stores no page boundaries, so `page_numbers` holds the 1-based section
+  number instead of a page.
+- A table becomes one block, a line per row with cells joined by ` | `; a
+  merged cell appears once, in the row where it starts.
+- Headers, footers, reviewer memos, equation script and field instructions are
+  left out. Text marked as deleted by change tracking is not filtered.
+- Password-protected files and the binary `.hwp` format are refused with an
+  error; save a `.hwp` as HWPX first.
+- The review webview shows an HWPX file as its extracted text.
 
 ### VLM only (IFC → JSONL + Images)
 
@@ -1180,7 +1196,7 @@ settings that made it can be matched by name.
 
 ```
 usage: aec-pipeline [-h] [--input-dir DIR] [--output-dir DIR]
-                    [--pdf PDF_PATH] [--ifc IFC_PATH]
+                    [--pdf PDF_PATH] [--hwpx HWPX_PATH] [--ifc IFC_PATH]
                     [--dataset {sft,dapt,both,dpo,star,rlvr,all}]
                     [--backend {ollama,llamaserver,gemini,anthropic,openai,none}]
                     [--vlm-backend {ollama,vlm,gemini,anthropic,openai,template,none}]
@@ -1206,9 +1222,10 @@ usage: aec-pipeline [-h] [--input-dir DIR] [--output-dir DIR]
                     [--only-new] [--dry-run] [--verbose]
 
 Options:
-  --input-dir DIR              Directory to scan for PDF/IFC files
+  --input-dir DIR              Directory to scan for PDF/HWPX/IFC files
   --output-dir DIR             Root directory for generated outputs
   --pdf PDF_PATH               Explicit PDF file(s) to process (repeatable)
+  --hwpx HWPX_PATH             Explicit HWPX file(s) to process (repeatable)
   --ifc IFC_PATH               Explicit IFC file(s) to process (repeatable)
 
   --dataset {sft,dapt,both,dpo,star,rlvr,all}
@@ -1867,6 +1884,7 @@ No change to the v0.5.4 dataset or its settings.
 - The VLM answer prompt moved into `config.json`.
 - `config.json` uses `input/` and `output/` and no holdout file.
 - VLM `provenance.vlm_model` records the model that was used.
+- HWPX documents are accepted as input (`--hwpx`, and the `input/` scan).
 - `--sft-tasks` keeps each task's `model` and `verifiers`.
 - LangChain is no longer a dependency.
 

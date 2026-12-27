@@ -8,7 +8,7 @@ from typing import Dict, List, Optional
 logger = logging.getLogger("AEC_Pipeline.webview.scanner")
 
 # Input types the pipeline actually consumes.
-INPUT_EXTS = {".pdf", ".ifc"}
+INPUT_EXTS = {".pdf", ".hwpx", ".ifc"}
 
 # Dataset JSONL written per input file -> dataset kind.
 DATASET_FILES = {

@@ -46,7 +46,7 @@ def _parse_args(defaults) -> argparse.Namespace:
         "--input-dir",
         type=Path,
         default=defaults.input_dir,
-        help="Directory to scan for PDF and IFC files.",
+        help="Directory to scan for PDF, HWPX and IFC files.",
     )
     parser.add_argument(
         "--output-dir",
@@ -61,6 +61,14 @@ def _parse_args(defaults) -> argparse.Namespace:
         dest="pdfs",
         metavar="PDF_PATH",
         help="Explicit PDF file(s) to process (repeatable).",
+    )
+    parser.add_argument(
+        "--hwpx",
+        type=Path,
+        action="append",
+        dest="pdfs",
+        metavar="HWPX_PATH",
+        help="Explicit HWPX file(s) to process (repeatable).",
     )
     parser.add_argument(
         "--ifc",

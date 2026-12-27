@@ -34,7 +34,7 @@ def classify(path: Path) -> str:
         return "jsonl"
     if ext == ".json":
         return "json"
-    if ext in TEXT_EXTS:
+    if ext in TEXT_EXTS or ext == ".hwpx":
         return "text"
     return "binary"
 
@@ -202,6 +202,16 @@ def jsonl_records(path: Path, offset: int = 0, limit: int = 50) -> dict:
 
 
 def text_content(path: Path) -> dict:
+    if path.suffix.lower() == ".hwpx":
+        # Shown as the text the pipeline extracts; HWPX has no page images.
+        from ..hwpx_extractor import read_hwpx  # noqa: PLC0415
+
+        try:
+            text = "\n\n".join(t for _, t in read_hwpx(path))
+        except (OSError, ValueError) as exc:
+            return {"text": f"(cannot read HWPX: {exc})", "error": str(exc),
+                    "truncated": False}
+        return {"text": text[:_TEXT_LIMIT], "truncated": len(text) > _TEXT_LIMIT}
     try:
         with open(path, "rb") as fh:
             blob = fh.read(_TEXT_LIMIT + 1)

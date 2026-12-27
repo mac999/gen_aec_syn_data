@@ -199,9 +199,10 @@ class PipelineConfig:
     # Which files count as documents. PDF alone was hard-coded, so a corpus
     # distributed as plain text -- eCFR, for one -- could not be ingested
     # without wrapping every section in a PDF first. Pages come from PyMuPDF
-    # for .pdf and from the file itself for the rest; chunking, filtering and
-    # everything downstream are shared.
-    input_extensions: tuple = (".pdf",)
+    # for .pdf, from the section XML for .hwpx (one "page" per section) and
+    # from the file itself for the rest; chunking, filtering and everything
+    # downstream are shared.
+    input_extensions: tuple = (".pdf", ".hwpx")
 
     # Where an over-long paragraph may be cut. Fixed-width windows split
     # mid-word -- 81% of chunks from a federal rule began inside a sentence,

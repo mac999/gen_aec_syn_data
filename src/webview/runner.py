@@ -85,7 +85,7 @@ class PipelineRunner:
 
         cmd = [sys.executable, "-u", "-m", _cli_module(), "--config", tmp]
         for path in targets or []:
-            flag = "--ifc" if path.suffix.lower() == ".ifc" else "--pdf"
+            flag = {".ifc": "--ifc", ".hwpx": "--hwpx"}.get(path.suffix.lower(), "--pdf")
             cmd += [flag, str(path)]
         if only_new:
             cmd.append("--only-new")

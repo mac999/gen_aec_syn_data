@@ -64,7 +64,7 @@
 
   function iconFor(name, ext, isDir) {
     if (isDir) return "📁";
-    const map = { ".pdf": "📄", ".ifc": "🏗", ".jsonl": "🗂", ".json": "🗂",
+    const map = { ".pdf": "📄", ".hwpx": "📄", ".ifc": "🏗", ".jsonl": "🗂", ".json": "🗂",
                   ".png": "🖼", ".jpg": "🖼", ".jpeg": "🖼", ".txt": "📝" };
     return map[ext] || "•";
   }
@@ -737,7 +737,7 @@
     $("#path-output").textContent = data.output_dir;
 
     const inStats = data.input_stats;
-    const kinds = inStats.by_ext.filter(e => [".pdf", ".ifc"].indexOf(e.ext) !== -1)
+    const kinds = inStats.by_ext.filter(e => [".pdf", ".hwpx", ".ifc"].indexOf(e.ext) !== -1)
       .map(e => `${e.ext.slice(1)} ${e.count}`).join(" · ");
     $("#stats-input").textContent =
       `${kinds ? kinds + " · " : ""}${fmtNum(inStats.files)} ${t("stat.files")} · ${fmtBytes(inStats.bytes)}`;

@@ -181,7 +181,19 @@ class PDFExtractor:
         doc_id = pdf_path.stem
         raw_pages: List[tuple[int, str]] = []  # (page_num, text)
 
-        if pdf_path.suffix.lower() != ".pdf":
+        suffix = pdf_path.suffix.lower()
+        if suffix == ".hwp":
+            # Read as text this would yield chunks of binary noise.
+            raise ValueError("binary .hwp is not supported; save it as .hwpx")
+        if suffix == ".hwpx":
+            from .hwpx_extractor import read_hwpx  # noqa: PLC0415
+
+            logger.info("Extracting text from HWPX: %s", pdf_path.name)
+            for section_num, text in read_hwpx(pdf_path):
+                text = normalise_pdf_text(text)
+                if text.strip():
+                    raw_pages.append((section_num, text))
+        elif suffix != ".pdf":
             # A text file is one page. Everything after this point -- joining,
             # chunking, the non-informative filter -- is the same as for a PDF.
             logger.info("Reading text document: %s", pdf_path.name)
