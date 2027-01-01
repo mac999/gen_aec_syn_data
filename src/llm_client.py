@@ -80,8 +80,9 @@ def step_backend(config, step: str) -> str:
     """The backend *step* ("sft" | "dapt_metadata" | "routing" | "vlm") uses.
 
     Metadata and routing follow ``llm_backend`` unless they name their own.
-    With ``llm_backend="none"`` they fall back to Ollama, since "none" turns
-    off QA generation only; each has its own off switch.
+    With ``llm_backend="none"`` they return "none" and the step is skipped: a
+    run asked to use no model must not reach for a local one. A step that
+    names its own backend still runs.
     """
     if step == "vlm":
         name = config.vlm_output_backend or "template"
@@ -93,9 +94,7 @@ def step_backend(config, step: str) -> str:
     else:
         spec = config.routing_classifier or {}
         own = (spec.get("llm") or {}).get("backend") or ""
-    if own:
-        return own
-    return "ollama" if config.llm_backend == "none" else config.llm_backend
+    return own or config.llm_backend
 
 
 def backend_model(config, backend: str, vision: bool = False) -> str:
@@ -533,14 +532,16 @@ def active_steps(config, n_docs: int, n_ifcs: int) -> List[str]:
         if config.dataset_mode != "dapt" and config.llm_backend != "none":
             steps.append("sft")
         if config.dataset_mode in ("dapt", "both", "all") \
-                and config.dapt_infer_metadata:
+                and config.dapt_infer_metadata \
+                and step_backend(config, "dapt_metadata") != "none":
             steps.append("dapt_metadata")
         spec = config.routing_classifier or {}
         labels_used = any("embed_label" in (r.get("when") or {})
                           for r in config.corpus_routes or []
                           if isinstance(r, dict))
         if labels_used and spec.get("labels") \
-                and (spec.get("llm") or {}).get("model"):
+                and (spec.get("llm") or {}).get("model") \
+                and step_backend(config, "routing") != "none":
             steps.append("routing")
     if n_ifcs and step_backend(config, "vlm") != "template":
         steps.append("vlm")

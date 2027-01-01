@@ -135,6 +135,15 @@ TASK_VERIFIERS: Dict[str, List[str]] = {
     "grounded_rag": ["length", "numbers"],
     "refusal": ["length", "refusal"],
     "terminology": ["length"],
+    "threshold_lookup": ["length", "numbers", "citations"],
+    "cited_answer": ["length", "numbers", "citations"],
+    "missing_measures": ["length", "numbers"],
+    "requirement_statement": ["length", "numbers"],
+    # The field value or quoted specification line is invented for the
+    # question, so its figure is not in the source by design; the clause the
+    # judgement rests on still has to be.
+    "compliance_verdict": ["length", "citations"],
+    "spec_comparison": ["length", "citations"],
 }
 
 

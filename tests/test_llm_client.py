@@ -8,12 +8,14 @@ import pytest
 
 from src import llm_client
 from src.config import DEFAULT_VLM_ANSWER_PROMPT_TEMPLATE, PipelineConfig
-from src.llm_client import (LLMClient, LLMError, LLMFatalError, estimate_run,
+from src.llm_client import (LLMClient, LLMError, LLMFatalError, active_steps,
+                            estimate_run,
                             missing_keys, routing_model, step_backend)
 from src.pipeline import AECPipeline
 from src.routing_classifier import EmbeddingRouter
 from src.schemas import DocumentChunk
-from src.sft_tasks import DEFAULT_SFT_TASK_SETS, resolve_tasks
+from src.sft_tasks import (DEFAULT_SFT_TASK_SETS, USE_CASE_SFT_TASKS,
+                           resolve_tasks)
 from src.sllm_dapt_engine import infer_doc_metadata
 from src.sllm_sft_engine import SLLM_SFT_Engine
 from src.vlm_engine import VLMEngine
@@ -205,7 +207,16 @@ def test_step_backends():
     c.routing_classifier["llm"]["backend"] = "ollama"
     assert routing_model(c, step_backend(c, "routing")) == "qwen3:30b-a3b"
     c.llm_backend = "none"
-    assert step_backend(c, "dapt_metadata") == "ollama"
+    assert step_backend(c, "dapt_metadata") == "none"
+    assert step_backend(c, "routing") == "ollama"      # names its own
+    assert infer_doc_metadata([make_chunk("본문")], c) == {}
+    c.routing_classifier = {"labels": {"a": ["x"]}, "llm": {"model": "m"}}
+    c.corpus_routes = [{"when": {"embed_label": "a"}, "emit": ["rag"]}]
+    c.dataset_mode = "dapt"
+    assert active_steps(c, 1, 0) == []
+    assert EmbeddingRouter(c).llm_model == ""
+    c.dapt_metadata_backend = "ollama"
+    assert active_steps(c, 1, 0) == ["dapt_metadata"]
 
 
 def test_dapt_metadata_and_routing_follow_backend(stub, cfg):
@@ -230,13 +241,13 @@ def test_sft_engine_on_hosted_backend(stub, cfg):
                        "final_label": "answerable"},
             "domain_tags": [], "source_doc_ids": ["d"]}
     stub.replies = [(200, {}, anthropic_ok(json.dumps({"qa_pairs": [pair]})))]
-    cfg.sft_task_set = "uc6_verdict"
+    cfg.sft_task_set = "uc8_citation"
     engine = SLLM_SFT_Engine(cfg)
     engine.set_output_dir(cfg.output_dir)
     chunk = make_chunk(text)
     assert engine.process_chunks([chunk]) == 1
     row = json.loads(engine.jsonl_path.read_text(encoding="utf-8"))
-    assert row["task_type"] == "reasoning"
+    assert row["task_type"] in ("cited_answer", "structure", "regulation_qa")
 
 
 def test_vlm_answer_and_provenance(stub, cfg, tmp_path):
@@ -272,7 +283,8 @@ def test_bad_vlm_prompt_fails_early(cfg, bad):
 
 def test_task_sets():
     c = PipelineConfig()
-    everything = [t.name for t in resolve_tasks(c)]
+    everything = [t.name for t in resolve_tasks(c)] + [
+        t["name"] for t in USE_CASE_SFT_TASKS]
     for name in DEFAULT_SFT_TASK_SETS:
         c.sft_task_set = name
         assert {t.name for t in resolve_tasks(c)} < set(everything)

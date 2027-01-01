@@ -199,10 +199,10 @@ class PipelineConfig:
     # Which files count as documents. PDF alone was hard-coded, so a corpus
     # distributed as plain text -- eCFR, for one -- could not be ingested
     # without wrapping every section in a PDF first. Pages come from PyMuPDF
-    # for .pdf, from the section XML for .hwpx (one "page" per section) and
+    # for .pdf, from the sections of .hwpx and .hwp (one "page" each) and
     # from the file itself for the rest; chunking, filtering and everything
     # downstream are shared.
-    input_extensions: tuple = (".pdf", ".hwpx")
+    input_extensions: tuple = (".pdf", ".hwpx", ".hwp")
 
     # Where an over-long paragraph may be cut. Fixed-width windows split
     # mid-word -- 81% of chunks from a federal rule began inside a sentence,
@@ -550,6 +550,13 @@ class PipelineConfig:
     # doc_routing.CORPORA. Rules are tried in order and the first match wins.
     # Empty list keeps the scored train/both/retrieve behaviour unchanged.
     corpus_routes: list = field(default_factory=list)
+
+    # What a content rule (embed_label) is judged on. "document" labels the
+    # opening chunk and routes the whole file by it. "chunk" labels every
+    # chunk and routes each by its own label, at one embedding call per
+    # chunk; chunks no content rule claims follow the path rules and the
+    # scorer. Without a content rule the two are the same.
+    routing_scope: str = "document"
 
     # Content-based labelling used by corpus_routes' `embed_label` condition.
     # {model, prefix, labels: {name: [example passages]}, uncertain_margin,

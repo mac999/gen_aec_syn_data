@@ -31,7 +31,8 @@ class SFTOutput(BaseModel):
     )
     final_label: str = Field(
         default="answerable",
-        description="compliant | non_compliant | answerable | unanswerable | ambiguous",
+        description="compliant | non_compliant | answerable | unanswerable | ambiguous "
+                    "| match | mismatch; each SFT task declares which it may emit",
     )
 
 

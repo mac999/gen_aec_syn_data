@@ -46,7 +46,7 @@ def _parse_args(defaults) -> argparse.Namespace:
         "--input-dir",
         type=Path,
         default=defaults.input_dir,
-        help="Directory to scan for PDF, HWPX and IFC files.",
+        help="Directory to scan for PDF, HWPX, HWP and IFC files.",
     )
     parser.add_argument(
         "--output-dir",
@@ -63,12 +63,12 @@ def _parse_args(defaults) -> argparse.Namespace:
         help="Explicit PDF file(s) to process (repeatable).",
     )
     parser.add_argument(
-        "--hwpx",
+        "--hwpx", "--hwp",
         type=Path,
         action="append",
         dest="pdfs",
-        metavar="HWPX_PATH",
-        help="Explicit HWPX file(s) to process (repeatable).",
+        metavar="HWP_PATH",
+        help="Explicit HWPX or HWP file(s) to process (repeatable).",
     )
     parser.add_argument(
         "--ifc",
@@ -267,6 +267,13 @@ def _parse_args(defaults) -> argparse.Namespace:
              "regulations and forms are routed to retrieval).",
     )
     parser.add_argument(
+        "--routing-scope",
+        default=defaults.routing_scope,
+        choices=["document", "chunk"],
+        help="What a content rule (corpus_routes embed_label) is judged on: "
+             "the document's opening chunk, or every chunk separately.",
+    )
+    parser.add_argument(
         "--sft-task-set",
         default=defaults.sft_task_set,
         metavar="NAME",
@@ -376,6 +383,7 @@ def _build_config(args: argparse.Namespace, base):
     _apply("ifc_render_height", args.render_size)
     _apply("raft_distractors", args.raft_distractors)
     _apply("doc_routing", args.doc_routing)
+    _apply("routing_scope", args.routing_scope)
     _apply("star_min_score", args.star_min_score)
     if args.reuse_images is not None:
         cfg.reuse_images = args.reuse_images

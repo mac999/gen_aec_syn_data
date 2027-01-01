@@ -62,12 +62,15 @@ def infer_doc_metadata(
     the whole document. Returns {} on any failure — the caller keeps its
     defaults rather than writing a guess.
     """
+    backend = step_backend(config, "dapt_metadata")
+    if backend == "none":
+        return {}
     head = "\n".join(c.text for c in chunks[:6])[:4000]
     client = client or LLMClient(config)
     try:
         raw = client.complete(
             _DOC_META_PROMPT.format(head=head),
-            step="dapt_metadata", backend=step_backend(config, "dapt_metadata"),
+            step="dapt_metadata", backend=backend,
             json_mode=True, temperature=0.0,
             # think=False shuts the reasoning channel; without it qwen3 spends
             # the whole num_predict budget there and returns an empty answer.

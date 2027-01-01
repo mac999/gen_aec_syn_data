@@ -61,7 +61,7 @@ This pipeline automates the full synthesis loop:
 
 ```
                                  ┌─ SFT  ─► QA pairs   (LLM)    ─► output/<pdf>/sllm_training_data.jsonl
-PDF / HWPX     ──►  Text Chunks ─┤
+PDF / HWPX·HWP ──►  Text Chunks ─┤
                                  └─ DAPT ─► raw corpus (no LLM) ─► output/<pdf>/dapt_training_data.jsonl
 IFC 3D Models  ──►  BIM Renders + Depth Maps ──► ComfyUI ControlNet ─► output/<ifc>/vlm_training_data.jsonl + Images
 ```
@@ -108,7 +108,7 @@ screen, edit the generation options and re-run without leaving the browser.
 | Feature                      | Detail                                                                                        |
 | ---------------------------- | --------------------------------------------------------------------------------------------- |
 | **PDF Extraction**     | PyMuPDF paragraph-aware chunking + text normalisation (vertical-type folding, TOC/page-furniture removal) |
-| **HWPX Input**         | `.hwpx` (KS X 6101) documents are read directly from the section XML — paragraphs, tables, captions, footnotes and text boxes — and share the PDF chunking path; no extra dependency |
+| **HWPX / HWP Input**   | `.hwpx` (KS X 6101) and `.hwp` (HWP 5.0 binary, or the HWPML XML form the law portal serves) are read directly — paragraphs, tables, captions, footnotes and text boxes — and share the PDF chunking path |
 | **OCR Fallback**       | Scanned PDFs (no text layer) are rasterised and read with EasyOCR, then follow the normal chunking path — fires only when text extraction finds nothing |
 | **SFT / DAPT Modes**   | `--dataset sft\|dapt\|both` — QA pairs (LLM) and/or raw domain corpus                        |
 | **sLLM Synthesis**     | Ollama, llama-server, Gemini, Anthropic or OpenAI — multi-QA per chunk, explicit context/output limits |
@@ -143,7 +143,7 @@ gen_aec_syn_data/
 ├── .env.example             # Template for .env
 ├── requirements.txt
 ├── pyproject.toml           # Packaging; exposes the `aec-pipeline` console script
-├── input/                   # Drop PDF / HWPX / IFC files here
+├── input/                   # Drop PDF / HWPX / HWP / IFC files here
 ├── output/                  # Auto-created; one sub-folder per input file
 │   ├── <pdf-stem>/
 │   │   ├── sllm_training_data.jsonl   # SFT (QA pairs)
@@ -166,6 +166,7 @@ gen_aec_syn_data/
     ├── schemas.py           # Pydantic schemas — SFTSample, DAPTSample, VLMSample
     ├── pdf_extractor.py     # PyMuPDF chunker
     ├── hwpx_extractor.py    # HWPX section XML reader (standard library only)
+    ├── hwp_extractor.py     # .hwp reader: HWPML XML and HWP 5.0 binary (olefile)
     ├── ifc_processor.py     # IfcOpenShell + z-buffer renderer / depth rasteriser
     ├── sllm_sft_engine.py   # SFT synthesis (QA pairs)
     ├── llm_client.py        # All LLM calls: backends, rate limits, usage, cost
@@ -701,18 +702,32 @@ python main.py --pdf input/regulation.pdf
 python main.py --hwpx input/specification.hwpx
 ```
 
-HWPX files in `input/` are picked up by the scan along with PDFs
-(`input_extensions`, default `[".pdf", ".hwpx"]`). Notes on HWPX:
+HWPX and HWP files in `input/` are picked up by the scan along with PDFs
+(`input_extensions`, default `[".pdf", ".hwpx", ".hwp"]`); `--hwp` is the same
+flag as `--hwpx`. An `.hwp` file is identified by its first bytes, not its name:
 
-- HWPX stores no page boundaries, so `page_numbers` holds the 1-based section
-  number instead of a page.
-- A table becomes one block, a line per row with cells joined by ` | `; a
-  merged cell appears once, in the row where it starts.
+| Content | Read by |
+|---|---|
+| HWPML (`<HWPML>` XML, as served by the national law portal) | standard library |
+| HWP 5.0 (OLE compound file) | `olefile` |
+| HWP 3.0 | not supported; save as HWPX |
+
+Notes:
+
+- Neither format stores page boundaries, so `page_numbers` holds the 1-based
+  section number instead of a page.
+- A table becomes one block, a line per row with cells joined by ` | `, laid
+  out by each cell's grid address. A label merged over several rows (40
+  characters or fewer) is repeated in each row it spans; longer merged text
+  appears once.
 - Headers, footers, reviewer memos, equation script and field instructions are
-  left out. Text marked as deleted by change tracking is not filtered.
-- Password-protected files and the binary `.hwp` format are refused with an
-  error; save a `.hwp` as HWPX first.
-- The review webview shows an HWPX file as its extracted text.
+  left out.
+- HWPX text marked as deleted by change tracking is dropped when every
+  deletion mark is paired; HWP and HWPML files are not filtered for it.
+- Password-protected files and HWP 5.0 distribution documents are refused with
+  an error.
+- The review webview shows these files as their extracted text, with hits
+  stepped through by the arrows or Enter / Shift+Enter.
 
 ### VLM only (IFC → JSONL + Images)
 
@@ -757,8 +772,8 @@ python main.py \
 python main.py --dataset sft --pdf input/regulation.pdf
 
 # DAPT — raw domain corpus for continued pre-training (no LLM writes the text).
-# --backend none skips SFT only: set "dapt_infer_metadata": false in config.json
-# to avoid the per-document LLM call as well.
+# --backend none makes no LLM call at all: SFT, the per-document metadata
+# inference and the routing classifier's LLM stage are skipped.
 python main.py --dataset dapt --backend none --pdf input/regulation.pdf
 
 # Both in a single pass
@@ -850,6 +865,14 @@ model such as `nomic-embed-text`, with labels and example sentences declared
 in config) before any generative model is consulted. See
 [doc/release_v054.md](doc/release_v054.md).
 
+A content rule (`embed_label`) is judged on the document's opening chunk and
+routes the whole file. With `"routing_scope": "chunk"` (or `--routing-scope
+chunk`) every chunk is labelled and routed on its own, so a form attached
+behind a regulation can go to the retrieval corpus alone while the clauses
+still train. Chunks no content rule claims follow the path rules and the
+scorer. This costs one embedding call per chunk, and SFT-derived rows (STaR,
+DPO, RLVR) follow the chunk they were written from.
+
 ```bash
 # Score each document and split accordingly
 python main.py --doc-routing auto --dataset both
@@ -915,7 +938,7 @@ python main.py --raft-distractors 5 --pdf input/reg.pdf
 ```
 
 Set `sft_tasks` in `config.json` to replace the default mix; each entry takes
-`{name, retrieval, template, weight}`. An empty list uses the defaults. A
+`{name, retrieval, template, weight}` and optionally `labels` and `requires`. An empty list uses the defaults. A
 single `open_book` entry reproduces the pre-v0.5 behaviour.
 
 #### Task sets per use case
@@ -923,19 +946,37 @@ single `open_book` entry reproduces the pre-v0.5 behaviour.
 `sft_task_set` (or `--sft-task-set`) runs a named group instead of every task.
 The built-in groups follow the kcbench use cases:
 
-| Set | Tasks |
+| Set | Tasks (first one written for the use case) |
 |---|---|
-| `uc1_safety` | `regulation_qa`, `procedure` |
-| `uc2_rebar_spec` | `regulation_qa`, `reasoning` |
+| `uc1_safety` | `threshold_lookup`, `regulation_qa`, `procedure` |
+| `uc2_rebar_spec` | `threshold_lookup`, `spec_comparison`, `regulation_qa` |
 | `uc4_faithfulness` | `grounded_rag`, `refusal`, `regulation_qa` |
-| `uc5_incident` | `reasoning`, `procedure` |
-| `uc6_verdict` | `reasoning` |
-| `uc7_requirement` | `regulation_qa`, `procedure` |
-| `uc8_citation` | `regulation_qa`, `structure` |
+| `uc5_incident` | `missing_measures`, `procedure`, `reasoning` |
+| `uc6_verdict` | `compliance_verdict`, `reasoning` |
+| `uc7_requirement` | `requirement_statement`, `regulation_qa` |
+| `uc8_citation` | `cited_answer`, `structure`, `regulation_qa` |
 
-The groups select existing task templates; they do not add prompts written for
-one use case, and their effect on kcbench scores has not been measured. uc3 (BIM
-against site photo) is the VLM track, configured by `vlm_tasks`.
+The use-case tasks are not in the default mix; a set (or `sft_tasks`) names
+them. Each asks for the answer form its use case is scored on:
+
+| Task | Answer form | `final_label` | Needs in the chunk |
+|---|---|---|---|
+| `threshold_lookup` | one sentence: clause, figure, unit and qualifier (이상/이하…) | `answerable` | a figure |
+| `compliance_verdict` | limit, comparison with a field value, verdict | `compliant` / `non_compliant` | a figure |
+| `spec_comparison` | clause requirement against a quoted specification line | `match` / `mismatch` | — |
+| `missing_measures` | the listed measures a site review left out, one per line | `answerable` | a list of 3+ items |
+| `requirement_statement` | the one requirement sentence, as worded | `answerable` | — |
+| `cited_answer` | answer, then `근거: <clause>` on its own line | `answerable` | — |
+
+Their effect on kcbench scores has not been measured. uc3 (BIM against site
+photo) is the VLM track, configured by `vlm_tasks`.
+
+Two optional task fields back this up. `labels` is the `final_label`
+vocabulary: a task with one label is stamped with it, and with several a
+sample carrying any other label is dropped. `requires` (`"figure"`, `"list"`)
+keeps a task away from chunks that cannot support it. A task declared without
+them behaves as before, which is the case for the `sft_tasks` shipped in
+`config.json`.
 
 Add or replace groups with `sft_task_sets`. An entry is a task name, or an
 object that overrides fields of that task:
@@ -1196,7 +1237,7 @@ settings that made it can be matched by name.
 
 ```
 usage: aec-pipeline [-h] [--input-dir DIR] [--output-dir DIR]
-                    [--pdf PDF_PATH] [--hwpx HWPX_PATH] [--ifc IFC_PATH]
+                    [--pdf PDF_PATH] [--hwpx HWP_PATH] [--ifc IFC_PATH]
                     [--dataset {sft,dapt,both,dpo,star,rlvr,all}]
                     [--backend {ollama,llamaserver,gemini,anthropic,openai,none}]
                     [--vlm-backend {ollama,vlm,gemini,anthropic,openai,template,none}]
@@ -1222,10 +1263,12 @@ usage: aec-pipeline [-h] [--input-dir DIR] [--output-dir DIR]
                     [--only-new] [--dry-run] [--verbose]
 
 Options:
-  --input-dir DIR              Directory to scan for PDF/HWPX/IFC files
+  --input-dir DIR              Directory to scan for PDF/HWPX/HWP/IFC files
   --output-dir DIR             Root directory for generated outputs
   --pdf PDF_PATH               Explicit PDF file(s) to process (repeatable)
-  --hwpx HWPX_PATH             Explicit HWPX file(s) to process (repeatable)
+  --hwpx, --hwp HWP_PATH       Explicit HWPX or HWP file(s) to process (repeatable)
+  --routing-scope {document,chunk}
+                               What a content routing rule is judged on  [document]
   --ifc IFC_PATH               Explicit IFC file(s) to process (repeatable)
 
   --dataset {sft,dapt,both,dpo,star,rlvr,all}
@@ -1565,9 +1608,9 @@ Key parameters:
 | SFT | `llm_backend`: `ollama`, `llamaserver`, `gemini`, `anthropic`, `openai` or `none` |
 | DPO, STaR, RLVR | none of their own; derived from the SFT samples |
 | DAPT text | no LLM |
-| DAPT metadata (`dapt_infer_metadata`) | `dapt_metadata_backend`, else `llm_backend` (`none` falls back to Ollama) |
+| DAPT metadata (`dapt_infer_metadata`) | `dapt_metadata_backend`, else `llm_backend` (skipped when that is `none`) |
 | Routing classifier, embedding stage | always Ollama |
-| Routing classifier, LLM stage | `routing_classifier.llm.backend`, else `llm_backend` (`none` falls back to Ollama) |
+| Routing classifier, LLM stage | `routing_classifier.llm.backend`, else `llm_backend` (skipped when that is `none`; a close call then stays unlabelled) |
 | VLM answers | `vlm_output_backend`: `ollama`, `gemini`, `anthropic`, `openai` or `template` |
 
 ### Ollama generation limits
@@ -1609,6 +1652,7 @@ pieces interact.
 | Parameter | Default | Description |
 |---|---|---|
 | `doc_routing` | `train` | `train`, `retrieve`, `both` or `auto` (same as `--doc-routing`) |
+| `routing_scope` | `document` | `document` or `chunk`: what a `corpus_routes` content rule is judged on (same as `--routing-scope`) |
 | `corpus_routes` | `[]` | Ordered cascade for `auto`: glob patterns, a structural gate for blank forms, the embedding classifier, then the LLM. Empty falls back to `routing_signals` scoring. |
 | `routing_classifier` | *(off)* | Nearest-centroid labeller over an Ollama embedding model (`nomic-embed-text`). Labels and example sentences are declared here; the `search_document:` prefix is added automatically. |
 | `rag_min_chars` | `120` | Chunks shorter than this are left out of `rag_corpus.jsonl` |
@@ -1838,9 +1882,8 @@ Seven default tasks replace the single `regulation_qa` entry, and each sample
 records the task that generated it. Records written before this change carry
 `task_type: "regulation_qa"` and remain usable without regeneration.
 
-Still open from the original plan: per-task `final_label` vocabularies
-(`compliant` / `non_compliant` for numeric judgement, `match` / `mismatch`
-for specification comparison). Today every task shares one label set.
+Each task can declare its `final_label` vocabulary (`labels`); see
+[Task sets per use case](#task-sets-per-use-case).
 
 ### 2. Split RAG-oriented documents out of the SFT corpus — done
 
@@ -1849,8 +1892,9 @@ Implemented as `--doc-routing`; see
 on filename and opening text with no LLM call, and retrieval records carry
 issuing body, document number, effective date and revision label.
 
-Still open: per-chunk routing (the decision is per document today), and
-supersession links between editions of the same regulation.
+Per-chunk routing is available as `routing_scope: "chunk"`.
+
+Still open: supersession links between editions of the same regulation.
 
 ### 3. One LLM client for every step — done
 
@@ -1864,8 +1908,7 @@ Still open: a run against each live API.
 
 See [Task sets per use case](#task-sets-per-use-case).
 
-Still open: templates written for a single use case, and measuring each set on
-kcbench.
+Still open: measuring each set on kcbench.
 
 ---
 
@@ -1884,7 +1927,14 @@ No change to the v0.5.4 dataset or its settings.
 - The VLM answer prompt moved into `config.json`.
 - `config.json` uses `input/` and `output/` and no holdout file.
 - VLM `provenance.vlm_model` records the model that was used.
-- HWPX documents are accepted as input (`--hwpx`, and the `input/` scan).
+- HWPX and HWP documents are accepted as input (`--hwpx` / `--hwp`, and the
+  `input/` scan). `.hwp` covers HWP 5.0 and HWPML; new dependency `olefile`.
+- `--backend none` makes no LLM call: DAPT metadata inference and the routing
+  LLM stage no longer fall back to Ollama unless they name their own backend.
+- `routing_scope: "chunk"` routes each chunk by its own content label.
+- Six SFT tasks written for single use cases, used by the built-in task sets;
+  per-task `labels` and `requires`.
+- Webview text viewer steps through search hits.
 - `--sft-tasks` keeps each task's `model` and `verifiers`.
 - LangChain is no longer a dependency.
 

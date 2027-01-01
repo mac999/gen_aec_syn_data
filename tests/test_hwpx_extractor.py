@@ -136,13 +136,6 @@ def test_extract_chunks_from_hwpx(tmp_path):
     assert {n for c in chunks for n in c.page_numbers} <= {1, 2}
 
 
-def test_binary_hwp_is_refused(tmp_path):
-    f = tmp_path / "old.hwp"
-    f.write_bytes(b"\xd0\xcf\x11\xe0")
-    with pytest.raises(ValueError, match="save it as .hwpx"):
-        PDFExtractor(PipelineConfig()).extract_chunks(f)
-
-
 def test_discovery_cli_and_webview(tmp_path, monkeypatch):
     assert ".hwpx" in PipelineConfig().input_extensions
     assert ".hwpx" in scanner.INPUT_EXTS

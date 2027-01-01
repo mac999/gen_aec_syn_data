@@ -64,7 +64,7 @@
 
   function iconFor(name, ext, isDir) {
     if (isDir) return "📁";
-    const map = { ".pdf": "📄", ".hwpx": "📄", ".ifc": "🏗", ".jsonl": "🗂", ".json": "🗂",
+    const map = { ".pdf": "📄", ".hwpx": "📄", ".hwp": "📄", ".ifc": "🏗", ".jsonl": "🗂", ".json": "🗂",
                   ".png": "🖼", ".jpg": "🖼", ".jpeg": "🖼", ".txt": "📝" };
     return map[ext] || "•";
   }
@@ -412,16 +412,33 @@
     pre.textContent = data.text + (data.truncated ? "\n\n… truncated …" : "");
     $("#viewer").appendChild(pre);
 
+    // Hits are stepped through with the arrows, or Enter / Shift+Enter.
+    const prev = el("button", "btn tiny", "‹"), next = el("button", "btn tiny", "›");
+    tools.append(prev, next);
+    let marks = [], at = -1;
+    const show = i => {
+      if (!marks.length) return;
+      if (marks[at]) marks[at].classList.remove("current");
+      at = (i + marks.length) % marks.length;
+      marks[at].classList.add("current");
+      marks[at].scrollIntoView({ block: "center" });
+      hits.textContent = `${at + 1} / ${marks.length} ${t("view.hits")}`;
+    };
+    prev.onclick = () => show(at - 1);
+    next.onclick = () => show(at + 1);
+    find.onkeydown = ev => {
+      if (ev.key === "Enter") { ev.preventDefault(); show(at + (ev.shiftKey ? -1 : 1)); }
+    };
+
     find.oninput = () => {
       const term = find.value.trim();
+      marks = []; at = -1;
       if (!term) { pre.textContent = data.text; hits.textContent = ""; return; }
       const rx = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "ig");
-      const escaped = escapeHtml(data.text);
-      let count = 0;
-      pre.innerHTML = escaped.replace(rx, m => { count++; return `<mark>${m}</mark>`; });
-      hits.textContent = `${count} ${t("view.hits")}`;
-      const first = pre.querySelector("mark");
-      if (first) first.scrollIntoView({ block: "center" });
+      pre.innerHTML = escapeHtml(data.text).replace(rx, m => `<mark>${m}</mark>`);
+      marks = Array.from(pre.querySelectorAll("mark"));
+      hits.textContent = `0 ${t("view.hits")}`;
+      show(0);
     };
   }
 
@@ -737,7 +754,7 @@
     $("#path-output").textContent = data.output_dir;
 
     const inStats = data.input_stats;
-    const kinds = inStats.by_ext.filter(e => [".pdf", ".hwpx", ".ifc"].indexOf(e.ext) !== -1)
+    const kinds = inStats.by_ext.filter(e => [".pdf", ".hwpx", ".hwp", ".ifc"].indexOf(e.ext) !== -1)
       .map(e => `${e.ext.slice(1)} ${e.count}`).join(" · ");
     $("#stats-input").textContent =
       `${kinds ? kinds + " · " : ""}${fmtNum(inStats.files)} ${t("stat.files")} · ${fmtBytes(inStats.bytes)}`;

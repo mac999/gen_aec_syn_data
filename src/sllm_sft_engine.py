@@ -28,7 +28,8 @@ from .config import (
 )
 from .llm_client import LLMClient, LLMFatalError
 from .raft import build_context
-from .sft_tasks import SFTTask, eligible_tasks, resolve_tasks, select_task
+from .sft_tasks import (SFTTask, eligible_tasks, resolve_tasks, select_task,
+                        settle_label)
 from .verifiers import (checks_for, cited_articles, citations_in,
                         measured_values, verify, verify_numbers)
 from .schemas import DocumentChunk, EvidenceBlock, SFTInput, SFTInputMetadata, SFTOutput, SFTSample
@@ -585,7 +586,16 @@ class SLLM_SFT_Engine:
                     )
                     for e in out.get("evidence", [])
                 ]
-                final_label = out.get("final_label", "answerable")
+                task = self._task_obj_of_chunk.get(chunk.chunk_index)
+                final_label = settle_label(
+                    task, out.get("final_label", "answerable"))
+                if final_label is None:
+                    logger.warning(
+                        "Dropping sample: final_label %r is not one of %s "
+                        "(task %s, chunk %d of '%s')",
+                        out.get("final_label"), list(task.labels), task.name,
+                        chunk.chunk_index, chunk.doc_id)
+                    return None
 
             sample_id = self._next_id(chunk.doc_id)
             return SFTSample(

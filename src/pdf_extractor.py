@@ -182,14 +182,15 @@ class PDFExtractor:
         raw_pages: List[tuple[int, str]] = []  # (page_num, text)
 
         suffix = pdf_path.suffix.lower()
-        if suffix == ".hwp":
-            # Read as text this would yield chunks of binary noise.
-            raise ValueError("binary .hwp is not supported; save it as .hwpx")
-        if suffix == ".hwpx":
-            from .hwpx_extractor import read_hwpx  # noqa: PLC0415
+        if suffix in (".hwpx", ".hwp"):
+            if suffix == ".hwpx":
+                from .hwpx_extractor import read_hwpx as read  # noqa: PLC0415
+            else:
+                from .hwp_extractor import read_hwp as read  # noqa: PLC0415
 
-            logger.info("Extracting text from HWPX: %s", pdf_path.name)
-            for section_num, text in read_hwpx(pdf_path):
+            logger.info("Extracting text from %s: %s",
+                        suffix[1:].upper(), pdf_path.name)
+            for section_num, text in read(pdf_path):
                 text = normalise_pdf_text(text)
                 if text.strip():
                     raw_pages.append((section_num, text))

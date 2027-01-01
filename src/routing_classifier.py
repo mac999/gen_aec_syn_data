@@ -100,8 +100,11 @@ class EmbeddingRouter:
         # are, and {labels} / {text} are filled in here.
         llm = spec.get("llm") or {}
         self.llm_backend = step_backend(config, "routing")
+        # No model name, or a run with no LLM backend: the cascade stops at
+        # the embedding stage and a close call stays uncertain.
         self.llm_model = (routing_model(config, self.llm_backend)
-                          if llm.get("model") else "")
+                          if llm.get("model") and self.llm_backend != "none"
+                          else "")
         self.client = client or LLMClient(config)
         self.llm_prompt = str(llm.get("prompt_template") or DEFAULT_LLM_PROMPT)
         self.llm_temperature = float(llm.get("temperature", 0.0))

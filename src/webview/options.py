@@ -12,7 +12,7 @@ from typing import Any, Dict, List
 
 # group key -> config field names, in display order
 GROUPS: List[tuple] = [
-    ("common", ["input_dir", "output_dir", "dataset_mode", "doc_routing",
+    ("common", ["input_dir", "output_dir", "dataset_mode", "doc_routing", "routing_scope",
                 "max_samples_per_doc", "batch_size"]),
     ("rag", ["routing_threshold", "routing_both_margin", "rag_min_chars",
              "routing_signals"]),
@@ -60,6 +60,7 @@ CHOICES: Dict[str, List[str]] = {
                     "openai", "none"],
     "vlm_output_backend": ["ollama", "gemini", "anthropic", "openai",
                            "template"],
+    "routing_scope": ["document", "chunk"],
     "vlm_control_hint": ["depth", "render"],
     "ifc_views": ["perspective", "top", "front", "side"],
     "vlm_photo_views": ["perspective", "top", "front", "side"],

@@ -15,6 +15,7 @@ Usage (from Python)
 from __future__ import annotations
 
 import logging
+from collections import Counter
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -112,7 +113,7 @@ class AECPipeline:
         if not pdfs and not ifcs:
             logger.warning(
                 "No input files found in '%s'. "
-                "Place PDF, HWPX or IFC files there and re-run.",
+                "Place PDF, HWPX, HWP or IFC files there and re-run.",
                 self.config.input_dir,
             )
             return
@@ -235,26 +236,37 @@ class AECPipeline:
                               verdict.label if verdict and verdict.label else None,
                               verdict.margin if verdict else 0.0)
         if decision is None:
-            setting = self.config.doc_routing
-            if setting == "auto":
-                decision = classify(pdf_path, chunks[0].text if chunks else "",
-                                    self.config.routing_threshold,
-                                    self.config.routing_both_margin,
-                                    self.config.routing_signals)
-            else:
-                decision = classify(pdf_path)
-                decision.route = setting if setting in ("train", "retrieve", "both") else "train"
+            decision = self._scored_decision(pdf_path, chunks)
+
+        # One decision per chunk. With routing_scope "document" they are all
+        # the document's; with "chunk" a content rule is tried on each chunk's
+        # own label, so a form attached behind a regulation can go to the
+        # index alone while the clauses in front of it still train.
+        by_chunk = self._chunk_decisions(pdf_path, chunks, routes, decision)
+
+        def part(corpus: str) -> List:
+            return [c for c in chunks if by_chunk[c.chunk_index].emits(corpus)]
+
+        def rows_for(corpus: str, rows: List[dict]) -> List[dict]:
+            # A row with no chunk index cannot be placed; it follows the
+            # document's decision.
+            return [r for r in rows
+                    if by_chunk.get(r.get("chunk_index"), decision).emits(corpus)]
 
         # The decision names the corpora directly; no route string is
         # translated into flags here any more, so a rule emitting, say, DAPT
         # and RAG but not SFT is expressible.
-        want_sft = want_sft and decision.emits("sft")
-        want_dapt = want_dapt and decision.emits("dapt")
-        want_dpo = want_dpo and decision.emits("dpo")
-        want_star = want_star and decision.emits("star")
-        want_rlvr = want_rlvr and decision.emits("rlvr")
+        want_sft = want_sft and bool(part("sft"))
+        want_dapt = want_dapt and bool(part("dapt"))
+        want_dpo = want_dpo and bool(part("dpo"))
+        want_star = want_star and bool(part("star"))
+        want_rlvr = want_rlvr and bool(part("rlvr"))
         logger.info("[PDF] route=%s score=%.1f %s",
                     decision.route, decision.score, decision.signals)
+        routes_used = Counter(d.route for d in by_chunk.values())
+        if len(routes_used) > 1:
+            logger.info("[PDF] chunk routes: %s", ", ".join(
+                f"{name}={n}" for name, n in routes_used.most_common()))
         logger.info(
             "[PDF] %d chunks extracted — starting sLLM synthesis (mode=%s)",
             len(chunks), mode,
@@ -269,7 +281,7 @@ class AECPipeline:
             try:
                 self.sllm_sft_engine.set_output_dir(
                     self.config.file_output_dir(stem, "sft", subdir))
-                count += self.sllm_sft_engine.process_chunks(chunks)
+                count += self.sllm_sft_engine.process_chunks(part("sft"))
                 logger.info("[PDF] SFT → %s", self.sllm_sft_engine.jsonl_path)
             except Exception as exc:
                 logger.error("[PDF] SFT engine error for '%s': %s", pdf_path.name, exc)
@@ -287,19 +299,28 @@ class AECPipeline:
                 if year:
                     doc_meta["source_date"] = year
                 count += self.sllm_dapt_engine.process_chunks(
-                    chunks, doc_meta=doc_meta
+                    part("dapt"), doc_meta=doc_meta
                 )
                 logger.info("[PDF] DAPT → %s", self.sllm_dapt_engine.jsonl_path)
             except Exception as exc:
                 logger.error("[PDF] DAPT engine error for '%s': %s", pdf_path.name, exc)
 
-        if decision.emits("rag"):
+        rag_chunks = part("rag")
+        if rag_chunks:
             try:
                 self.rag_engine.set_output_dir(
                     self.config.file_output_dir(stem, "rag", subdir))
-                count += self.rag_engine.process_chunks(
-                    chunks, extract_provenance(pdf_path, chunks[0].text if chunks else ""),
-                    decision.as_metadata())
+                provenance = extract_provenance(
+                    pdf_path, chunks[0].text if chunks else "")
+                # Each record carries the decision that sent it here, so the
+                # chunks are written one route at a time.
+                groups: dict = {}
+                for c in rag_chunks:
+                    groups.setdefault(id(by_chunk[c.chunk_index]), []).append(c)
+                for group in groups.values():
+                    count += self.rag_engine.process_chunks(
+                        group, provenance,
+                        by_chunk[group[0].chunk_index].as_metadata())
                 logger.info("[PDF] RAG -> %s", self.rag_engine.jsonl_path)
             except Exception as exc:
                 logger.error("[PDF] RAG engine error for '%s': %s", pdf_path.name, exc)
@@ -311,7 +332,8 @@ class AECPipeline:
             try:
                 self.star_engine.set_output_dir(
                     self.config.file_output_dir(stem, "star", subdir))
-                count += self.star_engine.filter_samples(sft_dicts, chunk_text)
+                count += self.star_engine.filter_samples(
+                    rows_for("star", sft_dicts), chunk_text)
                 logger.info("[PDF] STaR -> %s", self.star_engine.jsonl_path)
             except Exception as exc:
                 logger.error("[PDF] STaR engine error for '%s': %s", pdf_path.name, exc)
@@ -320,7 +342,8 @@ class AECPipeline:
             try:
                 self.rlvr_engine.set_output_dir(
                     self.config.file_output_dir(stem, "rlvr", subdir))
-                count += self.rlvr_engine.export(sft_dicts, chunk_text)
+                count += self.rlvr_engine.export(
+                    rows_for("rlvr", sft_dicts), chunk_text)
                 logger.info("[PDF] RLVR -> %s", self.rlvr_engine.jsonl_path)
             except Exception as exc:
                 logger.error("[PDF] RLVR engine error for '%s': %s", pdf_path.name, exc)
@@ -348,13 +371,53 @@ class AECPipeline:
                             dpo_source.append(s_)
                 self.dpo_engine.set_output_dir(
                     self.config.file_output_dir(stem, "dpo", subdir))
-                count += self.dpo_engine.build_pairs(dpo_source)
+                count += self.dpo_engine.build_pairs(rows_for("dpo", dpo_source))
                 logger.info("[PDF] DPO -> %s", self.dpo_engine.jsonl_path)
             except Exception as exc:
                 logger.error("[PDF] DPO engine error for '%s': %s", pdf_path.name, exc)
 
         logger.info("[PDF] Done '%s' — %d records generated", pdf_path.name, count)
         return count
+
+    def _scored_decision(self, path: Path, chunks):
+        """The route when no corpus_routes rule matched."""
+        setting = self.config.doc_routing
+        if setting == "auto":
+            return classify(path, chunks[0].text if chunks else "",
+                            self.config.routing_threshold,
+                            self.config.routing_both_margin,
+                            self.config.routing_signals)
+        decision = classify(path)
+        decision.route = setting if setting in ("train", "retrieve", "both") else "train"
+        return decision
+
+    def _chunk_decisions(self, path: Path, chunks, routes, decision) -> dict:
+        """Map chunk_index to the RouteDecision that chunk follows."""
+        by_chunk = {c.chunk_index: decision for c in chunks}
+        if getattr(self.config, "routing_scope", "document") != "chunk":
+            return by_chunk
+        labelled = any("embed_label" in (r.get("when") or {})
+                       for r in routes if isinstance(r, dict))
+        if not labelled:
+            # Path rules and the scorer read the file, not the chunk: every
+            # chunk would get the same answer the document already has.
+            return by_chunk
+        # A chunk no content rule claims follows what the file alone says.
+        # The document's own decision is not used for that: it may rest on
+        # the label of the opening chunk, which the other chunks do not share.
+        base = (match_rule(path, routes) or self._scored_decision(path, chunks))
+        by_chunk = {c.chunk_index: base for c in chunks}
+        # Chunks sharing a rule share one decision object, which is what the
+        # retrieval writer groups on.
+        shared: dict = {}
+        for chunk in chunks:
+            verdict = self.routing_classifier.label(chunk.text)
+            own = match_rule(path, routes,
+                             verdict.label if verdict and verdict.label else None,
+                             verdict.margin if verdict else 0.0)
+            if own is not None:
+                by_chunk[chunk.chunk_index] = shared.setdefault(own.route, own)
+        return by_chunk
 
     def _holdout_keys(self) -> set:
         """Documents the configured kcbench holdout file names.

@@ -19,7 +19,8 @@ import logging
 import re
 import zipfile
 from pathlib import Path
-from typing import List, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Tuple
 from xml.etree import ElementTree as ET
 
 logger = logging.getLogger("AEC_Pipeline.hwpx")
@@ -31,19 +32,45 @@ _SECTION_RE = re.compile(r"^Contents/section(\d+)\.xml$", re.IGNORECASE)
 _MAX_SECTION_BYTES = 128 << 20
 _MAX_TOTAL_BYTES = 512 << 20
 
-# Inline children of <hp:t> that stand for a character.
-_INLINE_TEXT = {"lineBreak": "\n", "tab": " ", "nbSpace": " ", "fwSpace": " ",
-                "hyphen": "-"}
+@dataclass(frozen=True)
+class XmlProfile:
+    """Element names of one XML dialect (OWPML here, HWPML in hwp_extractor)."""
+    p: str
+    t: str
+    tbl: str
+    tr: str
+    tc: str
+    caption: str
+    # Inline children of the text element that stand for a character.
+    inline: Dict[str, str]
+    # Subtrees that hold no body text: page furniture, layout caches, field
+    # instructions, reviewer memos, shape alt text and equation script.
+    skip: frozenset
+    # Element carrying colAddr/rowAddr and colSpan/rowSpan; "" when the cell
+    # element itself does.
+    cell_addr: tuple = ()
+    del_begin: str = ""
+    del_end: str = ""
 
-# Subtrees that hold no body text: page furniture, layout caches, field
-# instructions, reviewer memos, shape alt text and equation script.
-_SKIP = {"header", "footer", "linesegarray", "secPr", "parameters",
-         "hiddenComment", "shapeComment", "script", "pageNum", "autoNum",
-         "masterPage"}
+
+OWPML = XmlProfile(
+    p="p", t="t", tbl="tbl", tr="tr", tc="tc", caption="caption",
+    inline={"lineBreak": "\n", "tab": " ", "nbSpace": " ", "fwSpace": " ",
+            "hyphen": "-"},
+    skip=frozenset({"header", "footer", "linesegarray", "secPr", "parameters",
+                    "hiddenComment", "shapeComment", "script", "pageNum",
+                    "autoNum", "masterPage"}),
+    cell_addr=("cellAddr", "cellSpan"),
+    del_begin="deleteBegin", del_end="deleteEnd",
+)
+
+# A merged cell's text is repeated down the rows it spans only when it is a
+# label. Repeating a paragraph-sized cell would multiply it in the corpus.
+_FILL_MAX_CHARS = 40
 
 
 class HwpxError(ValueError):
-    """The file is not a readable HWPX document."""
+    """The file is not a readable HWP/HWPX document."""
 
 
 def _local(tag) -> str:
@@ -53,88 +80,164 @@ def _local(tag) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def _text_of(t_elem) -> str:
-    """Text of one <hp:t>, with inline control children resolved."""
-    parts = [t_elem.text or ""]
-    for child in t_elem:
-        parts.append(_INLINE_TEXT.get(_local(child.tag), ""))
-        parts.append(child.tail or "")
-    return "".join(parts)
+def _int(value, default=None):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
-def _paragraph(p_elem) -> Tuple[str, List[str]]:
+def table_lines(cells: List[dict]) -> str:
     """
-    Return (paragraph text, blocks nested in it).
+    Lay table cells out as one line per row, cells joined by " | ".
 
-    A table, text box or footnote is anchored inside a run of the paragraph
-    that carries it. Its content is returned separately so it follows the
-    paragraph instead of being spliced into the middle of a sentence.
+    Each cell is {row, addr, rowspan, text} in document order: ``row`` counts
+    the rows as stored and ``addr`` is the (row, column) the file states. When every cell states its grid address the address
+    decides the layout, and a label merged over several rows is repeated in
+    each of them: without that, the rows below it read as if the first column
+    were missing.
     """
-    text: List[str] = []
-    nested: List[str] = []
+    addressed = all(c.get("addr") is not None for c in cells)
+    grid: Dict[int, Dict[int, str]] = {}
+    if addressed:
+        for c in cells:
+            row, col = c["addr"]
+            grid.setdefault(row, {})[col] = c["text"]
+        for c in cells:
+            row, col = c["addr"]
+            if c["text"] and len(c["text"]) <= _FILL_MAX_CHARS:
+                for below in range(row + 1, row + max(1, c.get("rowspan") or 1)):
+                    grid.setdefault(below, {}).setdefault(col, c["text"])
+    else:
+        for c in cells:
+            row = grid.setdefault(c["row"], {})
+            row[len(row)] = c["text"]
+    lines = []
+    for row in sorted(grid):
+        texts = [grid[row][col] for col in sorted(grid[row])]
+        if any(texts):
+            lines.append(" | ".join(texts))
+    return "\n".join(lines)
 
-    def walk(elem) -> None:
+
+class XmlWalker:
+    """Collects body text blocks from one section tree."""
+
+    def __init__(self, profile: XmlProfile, root) -> None:
+        self.x = profile
+        self.deleting = False
+        # Tracked deletions are dropped only when every begin mark has an
+        # end mark; an unpaired mark would otherwise swallow the rest of the
+        # section.
+        self.track = False
+        if profile.del_begin:
+            names = [_local(e.tag) for e in root.iter()]
+            begins = names.count(profile.del_begin)
+            self.track = begins > 0 and begins == names.count(profile.del_end)
+
+    def _mark(self, name: str) -> bool:
+        if not self.track:
+            return False
+        if name == self.x.del_begin:
+            self.deleting = True
+        elif name == self.x.del_end:
+            self.deleting = False
+        else:
+            return False
+        return True
+
+    def _text_of(self, t_elem) -> str:
+        """Text of one text element, with inline control children resolved."""
+        parts = [] if self.deleting else [t_elem.text or ""]
+        for child in t_elem:
+            name = _local(child.tag)
+            if not self._mark(name) and not self.deleting:
+                parts.append(self.x.inline.get(name, ""))
+            if not self.deleting:
+                parts.append(child.tail or "")
+        return "".join(parts)
+
+    def paragraph(self, p_elem) -> List[str]:
+        """
+        Blocks of one paragraph: its own text, then what is anchored in it.
+
+        A table, text box or footnote sits inside a run of the paragraph that
+        carries it. Its content follows the paragraph instead of being
+        spliced into the middle of a sentence.
+        """
+        text: List[str] = []
+        nested: List[str] = []
+
+        def walk(elem) -> None:
+            for child in elem:
+                name = _local(child.tag)
+                if not name or name in self.x.skip:
+                    continue
+                if name == self.x.t:
+                    text.append(self._text_of(child))
+                elif name == self.x.tbl:
+                    nested.extend(self.table(child))
+                elif name == self.x.p:
+                    nested.extend(self.paragraph(child))
+                elif not self._mark(name):
+                    walk(child)
+
+        walk(p_elem)
+        own = "".join(text).strip()
+        return ([own] if own else []) + nested
+
+    def blocks(self, elem) -> List[str]:
+        """Blocks of every paragraph and table below *elem*."""
+        out: List[str] = []
         for child in elem:
             name = _local(child.tag)
-            if not name or name in _SKIP:
+            if not name or name in self.x.skip:
                 continue
-            if name == "t":
-                text.append(_text_of(child))
-            elif name == "tbl":
-                nested.extend(_table(child))
-            elif name == "p":
-                nested.extend(_blocks_of_paragraph(child))
+            if name == self.x.p:
+                out.extend(self.paragraph(child))
+            elif name == self.x.tbl:
+                out.extend(self.table(child))
             else:
-                walk(child)
+                out.extend(self.blocks(child))
+        return out
 
-    walk(p_elem)
-    return "".join(text).strip(), nested
+    def _cell(self, tc_elem, row: int) -> dict:
+        # A cell is one line; a table nested in it is flattened.
+        text = " ".join(" ".join(b.split()) for b in self.blocks(tc_elem)
+                        if b.strip())
+        sources = [tc_elem] + [c for c in tc_elem
+                               if _local(c.tag) in self.x.cell_addr]
+        attrs: Dict[str, str] = {}
+        for src in sources:
+            for key, value in src.attrib.items():
+                attrs.setdefault(_local(key).lower(), value)
+        r, c = _int(attrs.get("rowaddr")), _int(attrs.get("coladdr"))
+        return {"row": row, "text": text,
+                "addr": (r, c) if r is not None and c is not None else None,
+                "rowspan": _int(attrs.get("rowspan"), 1)}
 
-
-def _blocks_of_paragraph(p_elem) -> List[str]:
-    text, nested = _paragraph(p_elem)
-    return ([text] if text else []) + nested
-
-
-def _cell_text(tc_elem) -> str:
-    """All text of a table cell on one line; a nested table is flattened."""
-    blocks: List[str] = []
-
-    def walk(elem) -> None:
-        for child in elem:
+    def table(self, tbl_elem) -> List[str]:
+        """[caption..., table]; the table is one block so it chunks as a unit."""
+        cells: List[dict] = []
+        captions: List[str] = []
+        row = 0
+        for child in tbl_elem:
             name = _local(child.tag)
-            if not name or name in _SKIP:
-                continue
-            if name == "p":
-                blocks.extend(_blocks_of_paragraph(child))
-            else:
-                walk(child)
+            if name == self.x.tr:
+                cells.extend(self._cell(tc, row) for tc in child
+                             if _local(tc.tag) == self.x.tc)
+                row += 1
+            elif name == self.x.caption:
+                captions.extend(self.blocks(child))
+        body = table_lines(cells)
+        return captions + ([body] if body else [])
 
-    walk(tc_elem)
-    return " ".join(" ".join(b.split()) for b in blocks if b.strip())
 
-
-def _table(tbl_elem) -> List[str]:
-    """
-    Return [caption..., table], the table as one block with a line per row.
-
-    Rows stay in one block so the chunker treats the table as a unit. A
-    merged cell appears once, in the row where it starts, which is how the
-    file stores it.
-    """
-    rows: List[str] = []
-    captions: List[str] = []
-    for child in tbl_elem:
-        name = _local(child.tag)
-        if name == "tr":
-            cells = [_cell_text(tc) for tc in child if _local(tc.tag) == "tc"]
-            if any(cells):
-                rows.append(" | ".join(cells))
-        elif name == "caption":
-            for p in child.iter():
-                if _local(p.tag) == "p":
-                    captions.extend(_blocks_of_paragraph(p))
-    return captions + (["\n".join(rows)] if rows else [])
+def parse_xml(data: bytes, what: str = "section XML"):
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise HwpxError(f"{what} is malformed: {exc}") from exc
 
 
 def _section_text(data: bytes) -> str:
@@ -143,29 +246,10 @@ def _section_text(data: bytes) -> str:
     head = data[:4096]
     if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
         raise HwpxError("section XML declares a DTD")
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise HwpxError(f"section XML is malformed: {exc}") from exc
-
-    blocks: List[str] = []
-
-    def walk(elem) -> None:
-        for child in elem:
-            name = _local(child.tag)
-            if not name or name in _SKIP:
-                continue
-            if name == "p":
-                blocks.extend(_blocks_of_paragraph(child))
-            elif name == "tbl":
-                blocks.extend(_table(child))
-            else:
-                walk(child)
-
-    walk(root)
+    root = parse_xml(data)
     # A blank line between blocks is the paragraph boundary the chunker
     # splits on.
-    return "\n\n".join(blocks)
+    return "\n\n".join(XmlWalker(OWPML, root).blocks(root))
 
 
 def _is_encrypted(archive: zipfile.ZipFile) -> bool:

@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 logger = logging.getLogger("AEC_Pipeline.webview.preview")
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+HWP_EXTS = {".hwpx", ".hwp"}
 TEXT_EXTS = {".txt", ".md", ".csv", ".log", ".yaml", ".yml", ".ini", ".cfg"}
 _TEXT_LIMIT = 2 << 20  # 2 MB of a text file is plenty for review
 
@@ -34,7 +35,7 @@ def classify(path: Path) -> str:
         return "jsonl"
     if ext == ".json":
         return "json"
-    if ext in TEXT_EXTS or ext == ".hwpx":
+    if ext in TEXT_EXTS or ext in HWP_EXTS:
         return "text"
     return "binary"
 
@@ -202,15 +203,21 @@ def jsonl_records(path: Path, offset: int = 0, limit: int = 50) -> dict:
 
 
 def text_content(path: Path) -> dict:
-    if path.suffix.lower() == ".hwpx":
-        # Shown as the text the pipeline extracts; HWPX has no page images.
+    if path.suffix.lower() in HWP_EXTS:
+        # Shown as the text the pipeline extracts; there are no page images.
+        from ..hwp_extractor import read_hwp  # noqa: PLC0415
         from ..hwpx_extractor import read_hwpx  # noqa: PLC0415
 
+        read = read_hwpx if path.suffix.lower() == ".hwpx" else read_hwp
         try:
-            text = "\n\n".join(t for _, t in read_hwpx(path))
-        except (OSError, ValueError) as exc:
-            return {"text": f"(cannot read HWPX: {exc})", "error": str(exc),
-                    "truncated": False}
+            pages = read(path)
+        except (OSError, ValueError, ImportError) as exc:
+            return {"text": f"(cannot read {path.suffix[1:].upper()}: {exc})",
+                    "error": str(exc), "truncated": False}
+        # Sections are labelled only when there is more than one to tell apart.
+        text = "\n\n".join(
+            (f"── Section {n} ──\n\n{t}" if len(pages) > 1 else t)
+            for n, t in pages)
         return {"text": text[:_TEXT_LIMIT], "truncated": len(text) > _TEXT_LIMIT}
     try:
         with open(path, "rb") as fh:

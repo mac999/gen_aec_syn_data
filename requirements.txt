@@ -1,5 +1,6 @@
 # Core
 PyMuPDF>=1.23.0
+olefile>=0.46
 ifcopenshell>=0.7.0
 
 # Data validation

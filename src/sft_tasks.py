@@ -24,11 +24,12 @@ a group of them, so one config can serve several use cases (resolve_tasks).
 """
 from __future__ import annotations
 
+import re
 import zlib
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from .verifiers import checks_for, has_citation
+from .verifiers import checks_for, has_citation, measured_values
 
 RETRIEVAL_MODES = ("open_book", "closed_book", "raft")
 
@@ -88,6 +89,14 @@ class SFTTask:
     # a cheaper one. ``verifiers`` overrides which checks STaR and RLVR apply.
     model: str = ""
     verifiers: tuple = ()
+    # The final_label values this task may emit. Empty accepts any label,
+    # which is what a task declared without ``labels`` keeps doing.
+    labels: tuple = ()
+    # What the chunk must contain for the task to be worth asking of it:
+    # "figure" (a measured value with a unit) or "list" (three or more
+    # enumerated items). A judgement against a limit cannot be written from
+    # a passage that states none.
+    requires: tuple = ()
 
     def renders_context(self) -> bool:
         return self.retrieval in ("open_book", "raft")
@@ -98,6 +107,7 @@ class SFTTask:
 DEFAULT_SFT_TASKS: List[Dict[str, Any]] = [
     {
         "name": "regulation_qa",
+        "labels": ["answerable", "compliant", "non_compliant"],
         "retrieval": "open_book",
         "weight": 2.0,
         "template": _HEAD + (
@@ -113,6 +123,7 @@ DEFAULT_SFT_TASKS: List[Dict[str, Any]] = [
     },
     {
         "name": "procedure",
+        "labels": ["answerable"],
         "retrieval": "open_book",
         "weight": 1.0,
         "template": _HEAD + (
@@ -131,6 +142,7 @@ DEFAULT_SFT_TASKS: List[Dict[str, Any]] = [
     },
     {
         "name": "terminology",
+        "labels": ["answerable"],
         "retrieval": "closed_book",
         "weight": 1.0,
         "template": _HEAD + (
@@ -148,6 +160,7 @@ DEFAULT_SFT_TASKS: List[Dict[str, Any]] = [
     },
     {
         "name": "reasoning",
+        "labels": ["answerable", "compliant", "non_compliant"],
         "retrieval": "open_book",
         "weight": 1.0,
         "template": _HEAD + (
@@ -169,6 +182,7 @@ DEFAULT_SFT_TASKS: List[Dict[str, Any]] = [
     },
     {
         "name": "structure",
+        "labels": ["answerable"],
         "retrieval": "open_book",
         "weight": 0.5,
         "template": _HEAD + (
@@ -186,6 +200,7 @@ DEFAULT_SFT_TASKS: List[Dict[str, Any]] = [
     },
     {
         "name": "refusal",
+        "labels": ["unanswerable"],
         "retrieval": "raft",
         "weight": 1.0,
         "template": _HEAD + (
@@ -207,6 +222,7 @@ DEFAULT_SFT_TASKS: List[Dict[str, Any]] = [
     },
     {
         "name": "grounded_rag",
+        "labels": ["answerable"],
         "retrieval": "raft",
         "weight": 1.5,
         "template": _HEAD + (
@@ -224,6 +240,191 @@ DEFAULT_SFT_TASKS: List[Dict[str, Any]] = [
         ),
     },
 ]
+
+
+# Tasks written for one kcbench use case each. They are not part of the
+# default mix: a task set names them (DEFAULT_SFT_TASK_SETS), or ``sft_tasks``
+# lists them. Each mirrors the answer form its use case is scored on --
+# a figure with its qualifier, a verdict, a list of measures, one requirement
+# sentence, an answer with its clause on a separate line -- so the prompt
+# spells that form out instead of the general 2-4 sentence rule.
+_CLAUSE = "Clause (doc_id={doc_id}, chunk={chunk_index}):\n---\n{text}\n---\n\n"
+_CITE = (
+    "- The section or clause numbers this passage carries are: {sections}. "
+    "Cite only a number from that list, written exactly as listed, and put "
+    "the same string in evidence.section; if the list says none, cite "
+    "nothing and leave evidence.section empty.\n"
+)
+
+USE_CASE_SFT_TASKS: List[Dict[str, Any]] = [
+    {
+        "name": "threshold_lookup",
+        "requires": ["figure"],
+        "labels": ["answerable"],
+        "retrieval": "open_book",
+        "weight": 1.0,
+        "template": _HEAD + (
+            "From the clause below, write {n} question-answer pairs that each ask "
+            "for one *stated limit*: a dimension, quantity, period, ratio or count "
+            "the clause fixes.\n\n"
+            "Rules:\n"
+            "- The question names the regulated item and asks for its limit "
+            "(e.g. \"...는 몇 mm 이상이어야 하는가?\"). Do not put the figure in "
+            "the question.\n"
+            "- The answer is one sentence: the clause number, the item, the figure "
+            "with its unit copied exactly, and the qualifier the clause uses "
+            "(이상, 이하, 초과, 미만, 이내). Never drop or change the qualifier.\n"
+            "- Use only figures written in the passage; if the passage fixes no "
+            "limit, return an empty qa_pairs array.\n"
+            + _CITE +
+            "- final_label is always \"answerable\".\n\n"
+            + _CLAUSE + _schema(_CONTEXT, _EVIDENCE, "answerable")
+        ),
+    },
+    {
+        "name": "compliance_verdict",
+        "requires": ["figure"],
+        "labels": ["compliant", "non_compliant"],
+        "retrieval": "open_book",
+        "weight": 1.0,
+        "template": _HEAD + (
+            "From the clause below, write {n} *compliance judgements*. Each "
+            "question reports one measured or planned value from a site and asks "
+            "whether it complies with the clause.\n\n"
+            "Rules:\n"
+            "- Pick a limit the clause states. In the question, give a concrete "
+            "field value with the same unit (e.g. \"피복두께가 35 mm로 측정되었다. "
+            "규정에 적합한지 판정하시오.\"). Across the {n} pairs, make about half "
+            "of the values satisfy the limit and half violate it, and place some "
+            "close to the limit.\n"
+            "- The answer has three parts in this order: the limit with its "
+            "qualifier and clause number, the comparison of the field value with "
+            "that limit, and the verdict (적합 or 부적합).\n"
+            "- A value equal to the limit satisfies 이상/이하/이내 and violates "
+            "초과/미만. Check this before writing the verdict.\n"
+            "- The limit must be copied exactly from the passage.\n"
+            + _CITE +
+            "- final_label is \"compliant\" when the value meets the clause and "
+            "\"non_compliant\" when it does not. No other label.\n\n"
+            + _CLAUSE + _schema(_CONTEXT, _EVIDENCE, "<compliant|non_compliant>")
+        ),
+    },
+    {
+        "name": "spec_comparison",
+        "labels": ["match", "mismatch"],
+        "retrieval": "open_book",
+        "weight": 1.0,
+        "template": _HEAD + (
+            "From the clause below, write {n} *specification comparisons*. Each "
+            "question quotes one line of a drawing note or project specification "
+            "and asks whether it agrees with the clause.\n\n"
+            "Rules:\n"
+            "- Write the quoted line yourself so that it addresses something the "
+            "clause regulates: a material, grade, dimension, spacing, method, "
+            "actor, deadline or sequence. Across the {n} pairs, make about half "
+            "agree with the clause and half differ in one specific respect.\n"
+            "- The instruction field carries the line inside quotation marks and "
+            "then the request, in this shape: 공사시방서에 \"<the line>\"라고 "
+            "적혀 있다. 이 내용이 기준과 일치하는지 판정하시오. A question that "
+            "quotes no line is discarded.\n"
+            "- The answer states what the clause requires with its clause number, "
+            "then what the quoted line says, then 일치한다 or 일치하지 않는다 "
+            "and, if not, the single point of difference. Keep the English label "
+            "words out of the answer text.\n"
+            "- Requirements must be copied from the passage, not recalled.\n"
+            + _CITE +
+            "- final_label is \"match\" when the quoted line agrees with the "
+            "clause and \"mismatch\" when it does not. No other label.\n\n"
+            + _CLAUSE + _schema(_CONTEXT, _EVIDENCE, "<match|mismatch>")
+        ),
+    },
+    {
+        "name": "missing_measures",
+        "requires": ["list"],
+        "labels": ["answerable"],
+        "retrieval": "open_book",
+        "weight": 1.0,
+        "template": _HEAD + (
+            "The clause below lists required measures, conditions or items (각 호, "
+            "numbered or lettered). Write {n} *incident review* pairs from one "
+            "such list; if the passage has no list of at least three items, "
+            "return an empty qa_pairs array.\n\n"
+            "Rules:\n"
+            "- The instruction field is the finished question a site reviewer "
+            "would read, in three parts: one sentence setting the scene, the "
+            "measures confirmed on site as a bullet list quoted from the clause, "
+            "and the request \"위 기준이 요구하지만 이행이 확인되지 않은 조치를 "
+            "모두 나열하시오.\" naming the clause. It must not contain "
+            "directions to a writer.\n"
+            "- The answer lists every measure of the clause that the question "
+            "left out, one per line, in the clause's own wording, and nothing "
+            "that the clause does not list. Withhold a different subset in each "
+            "pair.\n"
+            "- Copy figures and units exactly as written.\n"
+            "- evidence.section names the clause the list belongs to, from this "
+            "list: {sections}; leave it empty if the list says none.\n"
+            "- final_label is always \"answerable\".\n\n"
+            + _CLAUSE + _schema(_CONTEXT, _EVIDENCE, "answerable")
+        ),
+    },
+    {
+        "name": "requirement_statement",
+        "labels": ["answerable"],
+        "retrieval": "open_book",
+        "weight": 1.0,
+        "template": _HEAD + (
+            "From the clause below, write {n} question-answer pairs that each ask "
+            "what the document *requires* regarding one subject.\n\n"
+            "Rules:\n"
+            "- The question names the document and the subject and asks what "
+            "must be done (e.g. \"「{doc_id}」에 따르면, 최소수심에 관하여 무엇을 "
+            "어떻게 하여야 하는가?\"). It does not quote the requirement.\n"
+            "- The answer is exactly one sentence, copied from the passage as it "
+            "is worded, including its figures, units and qualifier. Do not "
+            "paraphrase, merge two sentences or add an explanation.\n"
+            "- Choose sentences that impose an obligation (…하여야 한다, …할 것, "
+            "…로 한다), not definitions or headings.\n"
+            "- evidence.section names the clause the sentence is in, from this "
+            "list: {sections}; leave it empty if the list says none.\n"
+            "- final_label is always \"answerable\".\n\n"
+            + _CLAUSE + _schema(_CONTEXT, _EVIDENCE, "answerable")
+        ),
+    },
+    {
+        "name": "cited_answer",
+        "labels": ["answerable"],
+        "retrieval": "open_book",
+        "weight": 1.0,
+        "template": _HEAD + (
+            "From the clause below, write {n} question-answer pairs whose answer "
+            "states a fact and, separately, the clause that states it.\n\n"
+            "Rules:\n"
+            "- output.answer is one string holding exactly two lines joined by a "
+            "line break: first the answer itself in one full sentence, with "
+            "figures and units copied exactly, then \"근거: \" followed by one "
+            "clause number. Its shape is \"<answer sentence>\\n근거: <clause "
+            "number>\". An answer without the 근거 line is discarded, even if "
+            "evidence.section is filled in.\n"
+            "- The clause number on line 2 is the heading the answer sits under "
+            "in the passage, not a clause the passage merely refers to. It must "
+            "be one of: {sections}, written exactly as listed, and the same "
+            "string goes in evidence.section.\n"
+            "- When the passage carries several clause numbers, spread the {n} "
+            "questions over different ones.\n"
+            "- final_label is always \"answerable\".\n\n"
+            + _CLAUSE + _schema(_CONTEXT, _EVIDENCE, "answerable")
+        ),
+    },
+]
+
+
+# An enumerated item: "1.", "가.", "(1)", "①" opening a line.
+_ITEM = re.compile(r"(?m)^[ \t]*(?:\d{1,2}\.|[가-하]\.|\(\d{1,2}\)|[\u2460-\u2473])")
+
+_REQUIREMENTS = {
+    "figure": lambda text: bool(measured_values(text)),
+    "list": lambda text: len(_ITEM.findall(text)) >= 3,
+}
 
 
 def load_tasks(raw: Any) -> List[SFTTask]:
@@ -245,22 +446,51 @@ def load_tasks(raw: Any) -> List[SFTTask]:
         if weight <= 0:
             raise ValueError(f"sft_tasks[{i}] '{name}': weight must be > 0")
         verifiers = tuple(item.get("verifiers") or ())
+        labels = tuple(str(x).strip().lower() for x in item.get("labels") or ())
+        requires = tuple(str(x) for x in item.get("requires") or ())
+        unknown = set(requires) - set(_REQUIREMENTS)
+        if unknown:
+            raise ValueError(f"sft_tasks[{i}] '{name}': unknown requires "
+                             f"{sorted(unknown)}; known: {sorted(_REQUIREMENTS)}")
         tasks.append(SFTTask(name, mode, str(template), weight,
-                             str(item.get("model") or ""), verifiers))
+                             str(item.get("model") or ""), verifiers, labels,
+                             requires))
     return tasks
 
 
+def settle_label(task: Optional[SFTTask], label: Any) -> Optional[str]:
+    """The label to store for a sample of *task*, or None to drop the sample.
+
+    A task with one label is stamped with it whatever the model wrote, as the
+    refusal path already does. With several, a label outside the vocabulary
+    means the model answered a different question than the task asked, and
+    there is no telling which of the allowed labels it meant.
+    """
+    if task is None or not task.labels:
+        return label
+    value = str(label or "").strip().lower()
+    if len(task.labels) == 1:
+        return task.labels[0]
+    return value if value in task.labels else None
+
+
 # One group per kcbench use case that trains on text; uc3 (BIM vs. site photo)
-# is the VLM track and is configured by vlm_tasks. Each group reuses the task
-# templates above and differs only in which ones run and how often.
+# is the VLM track and is configured by vlm_tasks. Each group leads with the
+# task written for its use case and keeps a general task beside it, so the
+# model does not see one answer form only.
 DEFAULT_SFT_TASK_SETS: Dict[str, List[Any]] = {
-    "uc1_safety": ["regulation_qa", "procedure"],
-    "uc2_rebar_spec": ["regulation_qa", "reasoning"],
+    "uc1_safety": [{"name": "threshold_lookup", "weight": 2.0},
+                   "regulation_qa", "procedure"],
+    "uc2_rebar_spec": [{"name": "threshold_lookup", "weight": 2.0},
+                       "spec_comparison", "regulation_qa"],
     "uc4_faithfulness": ["grounded_rag", "refusal", "regulation_qa"],
-    "uc5_incident": ["reasoning", "procedure"],
-    "uc6_verdict": ["reasoning"],
-    "uc7_requirement": ["regulation_qa", "procedure"],
-    "uc8_citation": ["regulation_qa", "structure"],
+    "uc5_incident": [{"name": "missing_measures", "weight": 2.0},
+                     "procedure", "reasoning"],
+    "uc6_verdict": [{"name": "compliance_verdict", "weight": 3.0}, "reasoning"],
+    "uc7_requirement": [{"name": "requirement_statement", "weight": 2.0},
+                        "regulation_qa"],
+    "uc8_citation": [{"name": "cited_answer", "weight": 2.0},
+                     "structure", "regulation_qa"],
 }
 
 
@@ -275,7 +505,7 @@ def resolve_tasks(config) -> List[SFTTask]:
     A set entry is a task name, or an object whose keys replace those of the
     task it names ({"name": "reasoning", "weight": 2}); an object under a new
     name must be a complete task. Names are looked up in ``sft_tasks`` first,
-    then in the built-in tasks.
+    then in the built-in and use-case tasks.
     """
     if not config.sft_task_set:
         return load_tasks(config.sft_tasks)
@@ -283,8 +513,13 @@ def resolve_tasks(config) -> List[SFTTask]:
     if config.sft_task_set not in sets:
         raise ValueError(f"sft_task_set '{config.sft_task_set}' is not defined; "
                          f"available: {', '.join(sorted(sets))}")
-    known = {t["name"]: t for t in DEFAULT_SFT_TASKS}
-    known.update({t["name"]: t for t in config.sft_tasks or [] if t.get("name")})
+    known = {t["name"]: t for t in DEFAULT_SFT_TASKS + USE_CASE_SFT_TASKS}
+    # A config task replaces the built-in template of the same name but keeps
+    # its label vocabulary unless it states one.
+    for t in config.sft_tasks or []:
+        if t.get("name"):
+            known[t["name"]] = {**{k: v for k, v in known.get(t["name"], {}).items()
+                                   if k == "labels"}, **t}
     entries = []
     for entry in sets[config.sft_task_set]:
         own = entry if isinstance(entry, dict) else {"name": str(entry)}
@@ -304,13 +539,17 @@ def eligible_tasks(tasks: List[SFTTask], source: str,
 
     A chunk with no article or section number -- a form, a table, a notice --
     cannot ground a citation, so a task that verifies citations would reject
-    every answer written from it. Those chunks go to the other tasks.
+    every answer written from it. Those chunks go to the other tasks, as does
+    a chunk lacking what a task ``requires``. When no task fits, the chunk
+    keeps the full list rather than producing nothing.
     """
+    fit = [t for t in tasks
+           if all(_REQUIREMENTS[r](source) for r in t.requires)] or tasks
     if has_citation(source):
-        return tasks
-    kept = [t for t in tasks
+        return fit
+    kept = [t for t in fit
             if "citations" not in (list(t.verifiers) or checks_for(t.name, overrides))]
-    return kept or tasks
+    return kept or fit
 
 
 def select_task(tasks: List[SFTTask], index: int, doc_id: str = "") -> SFTTask:
